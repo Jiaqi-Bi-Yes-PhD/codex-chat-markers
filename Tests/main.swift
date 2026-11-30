@@ -1,0 +1,534 @@
+import AppKit
+import SQLite3
+
+// The fixture contains repeated chat titles, an unrelated link, an occluded
+// chat, a collapsed project, and a second appearance of a chat in Pinned.
+var checks = 0
+func check(_ ok: @autoclosure () -> Bool, _ label: String) {
+    guard ok() else { fputs("FAIL  \(label)\n", stderr); exit(1) }
+    checks += 1
+    print("PASS  \(label)")
+}
+
+let uuidA = "00000000-0000-4000-8000-000000000001"
+let uuidB = "00000000-0000-4000-8000-000000000002"
+let base = "app://-/local/"
+func key(_ url: String) -> String? { ChatIdentity.key(for: URL(string: url)!) }
+let keyA = key(base + uuidA)!
+let keyB = key(base + uuidB)!
+check(keyA.count == 64 && keyA != keyB, "Stable and distinct chat keys")
+check(key("app://-/index.html#/local/" + uuidA) == keyA, "Hash-router and path links identify the same chat")
+check(key(base + uuidA + "?surface=code-review") == keyA, "A view parameter does not split a chat")
+check(key(base + uuidA + "?hostId=another") != keyA, "Host-specific chats remain distinct")
+check(key("app://-/c/" + uuidA) != keyA, "Route kinds remain distinct")
+check(key("https://chatgpt.com/g/g-p-sample/c/" + uuidA) == key("https://chatgpt.com/c/" + uuidA),
+      "A project URL and plain URL agree for a ChatGPT chat")
+check(key("app://-/settings") == nil && key(base + "not-a-chat") == nil, "Unrelated links are ineligible")
+
+let suite = "org.codexprojectstars.tests." + UUID().uuidString
+let defaults = UserDefaults(suiteName: suite)!
+defer { defaults.removePersistentDomain(forName: suite) }
+let store = StarStore(defaults: defaults)
+store.set(.gold, for: keyA)
+store.set(.blue, for: keyB)
+store.set(.violet, for: keyA)
+let restored = StarStore(defaults: defaults)
+check(restored.marks == [keyA: .violet, keyB: .blue], "Separate colors survive a fresh store")
+restored.set(nil, for: keyA)
+check(StarStore(defaults: defaults).marks == [keyB: .blue], "Removing one star preserves the other")
+
+let sidebar = CGRect(x: 0, y: 50, width: 250, height: 230)
+func rowRect(_ y: CGFloat) -> CGRect { CGRect(x: 36, y: y, width: 170, height: 24) }
+func node(_ role: String, _ label: String = "", frame: CGRect? = nil, url: String? = nil,
+          children: [Int] = []) -> SidebarNode<Int> {
+    SidebarNode(role: role, label: label, frame: frame, url: url.flatMap(URL.init(string:)), children: children)
+}
+var tree = [
+    0: node("AXGroup", frame: sidebar, children: [1, 3, 9, 10]),
+    1: node("AXList", "Pinned", children: [2]),
+    2: node("AXLink", "Notes", frame: rowRect(55), url: base + uuidA),
+    3: node("AXList", "Chats in Field notes", children: [4, 5, 6, 7, 8]),
+    4: node("AXLink", "Notes", frame: rowRect(100), url: base + uuidA),
+    5: node("AXLink", "Notes", frame: rowRect(132), url: base + uuidB),
+    6: node("AXLink", "Settings", frame: rowRect(164), url: "app://-/settings"),
+    7: node("AXLink", "Covered chat", frame: rowRect(196), url: base + "00000000-0000-4000-8000-000000000003"),
+    8: node("AXLink", "Outside the viewport", frame: rowRect(300), url: base + uuidA),
+    9: node("AXList", "Chats in Empty folder"),
+    10: node("AXList", "Recent chats", children: [11]),
+    11: node("AXLink", "Notes", frame: rowRect(228), url: base + uuidA)
+]
+func collect() -> [ProjectRow] {
+    ProjectRows.collect(from: 0, in: sidebar, read: { id, _ in tree[id] }, visible: { id, _ in id != 7 })
+}
+let rows = collect()
+check(rows.map(\.key) == [keyA, keyB], "Only visible project rows qualify, in their original order")
+check(rows.map(\.link) == [rowRect(100), rowRect(132)], "Pinned and recent duplicates never receive a badge")
+check(rows.allSatisfy { $0.badge.maxX <= $0.link.minX && sidebar.contains($0.badge) },
+      "Stars fit in the project's left gutter")
+check(rows.allSatisfy { $0.hoverRegion.contains($0.badge) &&
+    $0.hoverRegion.contains(CGPoint(x: $0.link.minX + 28, y: $0.link.midY)) &&
+    $0.hoverRegion.contains(CGPoint(x: $0.link.maxX - 4, y: $0.link.midY)) &&
+    !$0.hoverRegion.contains(CGPoint(x: $0.link.midX, y: $0.link.maxY + 8)) },
+      "The whole chat row reveals its left star without spilling into adjacent rows")
+check(!SidebarGeometry.scrollMovesSidebar(dx: 0, dy: 0, pointer: CGPoint(x: 60, y: 100), viewport: sidebar) &&
+      !SidebarGeometry.scrollMovesSidebar(dx: 0, dy: 8, pointer: CGPoint(x: 400, y: 100), viewport: sidebar) &&
+      SidebarGeometry.scrollMovesSidebar(dx: 0, dy: 8, pointer: CGPoint(x: 60, y: 100), viewport: sidebar),
+      "Only a real scroll over the sidebar clears its controls")
+var scroll = node("AXScrollArea", frame: CGRect(x: 0, y: 130, width: 250, height: 70), children: [3])
+scroll.clipsChildren = true
+tree[12] = scroll
+let clippedRows = ProjectRows.collect(from: 12, in: sidebar, read: { id, _ in tree[id] }, visible: { _, _ in true })
+check(clippedRows.map(\.key).contains(keyB) && !clippedRows.map(\.key).contains(keyA),
+      "A project scroller clips its offscreen chat and its star")
+tree[4] = node("AXLink", "Renamed chat", frame: rowRect(108), url: base + uuidA)
+check(collect().first?.key == keyA && collect().first?.link == rowRect(108),
+      "Renaming and moving a row preserve its star identity")
+tree[3] = node("AXList", "Chats in Field notes")
+check(collect().isEmpty, "Collapsing a project removes its visible star controls")
+let catalogDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+try FileManager.default.createDirectory(at: catalogDir, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: catalogDir) }
+var db: OpaquePointer?
+let fixtureDB = catalogDir.appendingPathComponent("state_5.sqlite")
+check(sqlite3_open(fixtureDB.path, &db) == SQLITE_OK, "Creates isolated catalog fixture")
+let sql = """
+CREATE TABLE threads(id TEXT, name TEXT, title TEXT, cwd TEXT, archived INTEGER);
+INSERT INTO threads VALUES ('\(uuidA)','Notes','Old notes','/fixture/a',0),
+                           ('\(uuidB)','Notes','Notes','/fixture/b/subfolder',0),
+                           ('00000000-0000-4000-8000-000000000003','Archived','Archived','/fixture/a',1);
+"""
+check(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK, "Constructs a pre-project-ID database")
+sqlite3_close(db)
+let metadata: [String: Any] = ["local-projects": [
+    "a": ["name": "Field notes", "rootPaths": ["/fixture/a"]],
+    "b": ["name": "Another project", "rootPaths": ["/fixture/b"]]
+], "thread-project-assignments": [uuidA: ["projectId": "a"]]]
+try JSONSerialization.data(withJSONObject: metadata).write(to: catalogDir.appendingPathComponent(".codex-global-state.json"))
+var catalog = ChatCatalog.read(from: catalogDir)
+check(catalog.match(project: "Field notes", labels: ["Notes"]) == keyA &&
+      catalog.match(project: "Another project", labels: ["Notes"]) == keyB,
+      "Buttons with identical titles in different projects resolve to the correct IDs")
+check(catalog.match(project: "Field notes", labels: ["Archived"]) == nil, "Archived catalog entries are excluded")
+check(catalog.match(project: "Field notes", labels: ["Notes, Unread"]) == keyA,
+      "A decorated accessibility label resolves through an exact title component")
+tree[3] = node("AXList", "Chats in Field notes", children: [4])
+tree[4] = node("AXButton", "Notes", frame: rowRect(100))
+let buttonRows = ProjectRows.collect(from: 0, in: sidebar, catalog: catalog, read: { id, _ in tree[id] },
+                                     visible: { _, _ in true })
+check(buttonRows.map(\.key) == [keyA] && buttonRows.first?.listName == "Chats in Field notes",
+      "A native project-row button works without a URL")
+let titleRow = CGRect(x: 44, y: 98, width: 187, height: 22)
+let titleText = CGRect(x: 44, y: 100, width: 175, height: 18)
+let primaryPoint = CGPoint(x: titleRow.midX, y: titleRow.midY)
+func titleHit(_ name: String, rect: CGRect = titleText, sameList: Bool = true) -> ProjectTitleHit {
+    ProjectTitleHit(row: titleRow, text: rect, point: primaryPoint, sameList: sameList,
+                    expected: ["Notes", "Old notes"], actual: [name])
+}
+check(titleHit("Notes").accepted, "A visible title sibling counts as a hit on its own chat")
+let actionRow = CGRect(x: titleRow.minX, y: titleRow.minY, width: 125, height: titleRow.height)
+let actionPoint = CGPoint(x: actionRow.midX, y: actionRow.midY)
+func hitWithActions(_ title: String, sameList: Bool = true) -> ProjectTitleHit {
+    ProjectTitleHit(row: actionRow, text: titleText, point: actionPoint,
+                    sameList: sameList, expected: ["Notes"], actual: [title])
+}
+check(hitWithActions("Notes").accepted, "A 175-point title stays visible over its 125-point hover button")
+check(!hitWithActions("Unrelated").accepted && !hitWithActions("Notes", sameList: false).accepted,
+      "A narrower button still requires the correct title and project")
+check(!titleHit("A different chat").accepted, "Coincident readable text for another chat is rejected")
+check(!titleHit("Notes", sameList: false).accepted, "A matching title in another project cannot win a hit")
+check(!titleHit("Notes", rect: titleText.offsetBy(dx: 0, dy: 22)).accepted, "A neighboring line cannot validate this chat")
+check(titleHit("").accepted && !titleHit("", rect: titleText.insetBy(dx: 20, dy: 0)).accepted,
+      "Unlabelled text must tightly fit the same leading title area")
+check(SidebarGeometry.hitPoints(in: titleRow).contains { titleRow.contains($0) && !titleText.contains($0) },
+      "The hit test also samples the button outside its overlaid text")
+tree[4] = node("AXButton", "Notes, Unread", frame: titleRow)
+let siblings = ProjectRows.collect(from: 0, in: sidebar, catalog: catalog, read: { id, _ in tree[id] }) { id, row in
+    id == 4 && ProjectTitleHit(row: row.link, text: titleText, point: row.hitPoint, sameList: true,
+                               expected: row.expectedTitles, actual: ["Notes"]).accepted
+}
+check(siblings.map(\.key) == [keyA], "The project traversal resolves a decorated button through its sibling title")
+var hoverPasses = 0
+let trailingPointer = CGPoint(x: titleRow.maxX - 4, y: titleRow.midY)
+for frame in [titleRow, actionRow, titleRow, actionRow, titleRow, actionRow] {
+    tree[4] = node("AXButton", "Notes", frame: frame)
+    let scanned = ProjectRows.collect(from: 0, in: sidebar, catalog: catalog, read: { id, _ in tree[id] }) { id, row in
+        id == 4 && ProjectTitleHit(row: row.link, text: titleText, point: row.hitPoint, sameList: true,
+                                   expected: row.expectedTitles, actual: ["Notes"]).accepted
+    }
+    if let result = scanned.first, result.key == keyA, result.badge == siblings.first?.badge,
+       result.hoverRegion.contains(trailingPointer) && result.hoverRegion.contains(result.badge) { hoverPasses += 1 }
+}
+check(hoverPasses == 6, "The same star stays anchored and reachable across alternating normal and hover widths")
+
+let desktop = DesktopWindow(id: 100, pid: 10, layer: 0, frame: CGRect(x: 0, y: 0, width: 1440, height: 903))
+let slot = SidebarGeometry.badge(for: actionRow, in: sidebar)!
+check(slot == CGRect(x: 16, y: 103, width: 12, height: 12) && slot.maxX < actionRow.minX,
+      "The 12-point star stays centered in the existing indentation")
+let shortIndent = CGRect(x: 28, y: 90, width: 120, height: 30)
+let shallowClip = CGRect(x: 0, y: 96, width: 250, height: 20)
+check(SidebarGeometry.badge(for: shortIndent, in: sidebar, clip: shallowClip) ==
+      CGRect(x: 8, y: 99, width: 12, height: 12),
+      "A narrower indentation keeps the complete star centered in the visible row")
+check(SidebarGeometry.badge(for: actionRow.offsetBy(dx: 30, dy: 22), in: sidebar)!.minY > slot.maxY &&
+      !slot.contains(CGPoint(x: actionRow.minX + 1, y: actionRow.midY)),
+      "Neighboring row and title clicks stay outside the star")
+let badgeWindow = DesktopWindow(id: 101, pid: 11, layer: NSWindow.Level.floating.rawValue, frame: slot)
+let exposed = WindowStack(windows: [badgeWindow, desktop])
+let center = CGPoint(x: slot.midX, y: slot.midY)
+check(exposed.hostWindow(pid: 10, bounds: desktop.frame.offsetBy(dx: 0.5, dy: -0.5))?.id == desktop.id &&
+      exposed.hostWindow(pid: 11, bounds: desktop.frame) == nil &&
+      exposed.hostWindow(pid: 10, bounds: desktop.frame.offsetBy(dx: 50, dy: 0)) == nil,
+      "Window matching checks the host PID, regular window level and screen geometry")
+check(exposed.exposes(desktop.id, at: center, badgeOwners: [11]) &&
+      !exposed.exposes(desktop.id, at: center, badgeOwners: []) &&
+      !exposed.exposes(desktop.id, at: CGPoint(x: -1, y: 0), badgeOwners: [11]),
+      "Only the companion's small floating badge is transparent to the host visibility check")
+for (pid, label) in [(pid_t(10), "Another window from Codex"), (pid_t(11), "The companion sample"), (pid_t(12), "Another app")] {
+    let covering = DesktopWindow(id: 102, pid: pid, layer: 0, frame: sidebar)
+    let stack = WindowStack(windows: [badgeWindow, covering, desktop])
+    check(!stack.exposes(desktop.id, at: center, badgeOwners: [11]),
+          "\(label) covering the row blocks both display and selection")
+}
+
+func mountedRows(_ controls: [Int: SidebarNode<Int>], project: String = "Field notes", listFrame: CGRect = sidebar,
+                 stack: WindowStack = exposed, sampledRole: String = "AXGroup", trace: ScanCounts? = nil,
+                 preferences: MarkerPreferences = MarkerPreferences(),
+                 resolve: ((ProjectRow) -> Bool)? = nil) -> SidebarSnapshot {
+    var mount = controls
+    mount[0] = node("AXGroup", frame: sidebar, children: [1])
+    mount[1] = node("AXList", "Chats in " + project, frame: listFrame, children: controls.keys.sorted())
+    let found = ProjectRows.collect(from: 0, in: sidebar, counts: trace, catalog: catalog, preferences: preferences, read: { id, _ in mount[id] },
+        diagnoseHit: { _, _ in ["role": sampledRole] }, resolveOverlap: resolve) { _, row in
+        row.isExposed(in: stack, above: desktop, badgeOwners: [11])
+    }
+    return SidebarSnapshot(rows: found, status: "")
+}
+let editable = mountedRows([4: node("AXButton", "Notes", frame: titleRow)]).rows[0]
+var stableFrames = 0
+var overlapQueries = 0
+for index in 0..<32 {
+    let frame = index.isMultiple(of: 2) ? actionRow : titleRow
+    let role = ["AXGroup", "AXStaticText", "AXButton", "AXGroup"][index % 4]
+    let trace = ScanCounts(targetKey: keyA)
+    let scan = mountedRows([4 + index: node("AXButton", "Notes", frame: frame)], sampledRole: role, trace: trace) { _ in
+        overlapQueries += 1
+        return false
+    }
+    let hit = trace.target["hitTest"] as? [String: Any]
+    if scan.rows.count == 1, scan.rows[0].badge == editable.badge, scan.stillContains(editable),
+       hit?["role"] as? String == role { stableFrames += 1 }
+}
+check(stableFrames == 32 && overlapQueries == 0,
+      "A remounted chat keeps its badge and click target while point hits alternate between title, button and whole window")
+let otherRow = node("AXLink", "Notes", frame: actionRow, url: base + uuidB)
+let sameRow = node("AXLink", "Notes", frame: actionRow, url: base + uuidA)
+check(!mountedRows([4: otherRow]).stillContains(editable) &&
+      !mountedRows([4: sameRow], project: "Another project").stillContains(editable) &&
+      !mountedRows([4: node("AXButton", "Notes", frame: actionRow.offsetBy(dx: 0, dy: 12))]).stillContains(editable),
+      "A replacement chat, changed project or scrolled position invalidates a pending click")
+let clippedList = CGRect(x: sidebar.minX, y: actionRow.maxY + 1, width: sidebar.width, height: 48)
+check(mountedRows([4: sameRow], listFrame: clippedList).rows.isEmpty,
+      "A mounted chat outside its own project's visible bounds has no star")
+let obscurer = DesktopWindow(id: 102, pid: 12, layer: 0, frame: slot)
+let obscured = WindowStack(windows: [badgeWindow, obscurer, desktop])
+check(!mountedRows([4: sameRow], stack: obscured).stillContains(editable),
+      "Covering the left star alone invalidates the old click target")
+let cornerCover = DesktopWindow(id: 103, pid: 12, layer: 0, frame: CGRect(x: slot.minX, y: slot.minY, width: 5, height: 5))
+check(!mountedRows([4: sameRow], stack: WindowStack(windows: [badgeWindow, cornerCover, desktop])).stillContains(editable),
+      "An obstruction covering part of the star blocks the control")
+let shift = mountedRows([4: node("AXButton", "Notes", frame: actionRow.offsetBy(dx: 0, dy: 5))])
+check(shift.stillContains(editable, at: CGPoint(x: slot.midX, y: slot.midY)) &&
+      !shift.stillContains(editable, at: CGPoint(x: slot.midX, y: slot.minY + 2)) &&
+      !mountedRows([4: sameRow]).stillContains(editable, at: CGPoint(x: slot.minX+1, y: slot.minY+1)) &&
+      !shift.stillContains(editable, at: actionPoint),
+      "A click must lie inside the star silhouette before and after a row moves")
+check(mountedRows([4: sameRow, 5: otherRow]).rows.isEmpty &&
+      mountedRows([4: sameRow, 5: otherRow], resolve: { _ in true }).rows.isEmpty,
+      "Two different chats mounted at one position require a unique positive hit")
+var queries: [String] = []
+let unambiguous = mountedRows([4: sameRow, 5: otherRow]) { row in
+    queries.append(row.key)
+    return row.key == keyB
+}
+check(unambiguous.rows.map(\.key) == [keyB] && queries.sorted() == [keyA, keyB].sorted(),
+      "Overlapping chats use one consistent hit result per candidate")
+
+var streak = VisibilityStreak()
+check(!streak.isSustained(onScreen: true, now: 0), "A cached panel cannot certify a new locate request")
+streak.recordScan(foundTarget: true)
+check(!streak.isSustained(onScreen: true, now: 1), "One painted frame cannot certify visibility")
+for _ in 0..<3 { streak.recordScan(foundTarget: true) }
+check(!streak.isSustained(onScreen: true, now: 6.1), "Elapsed time cannot substitute for five fresh scans")
+streak.recordScan(foundTarget: true)
+check(streak.isSustained(onScreen: true, now: 6.2),
+      "A locate succeeds after five fresh scans and five continuous seconds on screen")
+check(!streak.isSustained(onScreen: false, now: 6.3) && streak.freshScans == 0,
+      "A hidden panel resets the sustained-visibility check")
+streak.recordScan(foundTarget: true)
+streak.recordScan(foundTarget: false)
+check(!streak.isSustained(onScreen: true, now: 9) && streak.freshScans == 0,
+      "A missed target on a fresh scan also clears stale visibility")
+catalog.add(id: uuidB, titles: ["Notes"], projects: ["Field notes"])
+check(catalog.match(project: "Field notes", labels: ["Notes"]) == nil,
+      "An ambiguous button never receives another chat's star")
+check(SidebarGeometry.appKit(CGRect(x: -600, y: -240, width: 18, height: 18), primaryTop: 900)
+      == CGRect(x: -600, y: 1122, width: 18, height: 18), "Quartz coordinates translate on a secondary display")
+
+_ = NSApplication.shared
+NSApp.setActivationPolicy(.accessory)
+let badgePanel = BadgePanel()
+let hostWindow = NSWindow(contentRect: CGRect(x: 80, y: 100, width: 120, height: 76),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+hostWindow.isReleasedWhenClosed = false
+hostWindow.orderFrontRegardless()
+badgePanel.setFrame(CGRect(origin: CGPoint(x: 90, y: 124), size: slot.size), display: true)
+badgePanel.star.titleHovered = true
+badgePanel.orderFrontRegardless()
+RunLoop.current.run(until: Date().addingTimeInterval(0.16))
+let quartz = SidebarGeometry.appKit(badgePanel.frame, primaryTop: NSScreen.screens.first!.frame.maxY)
+let visibility = badgePanel.visibilityReport(above: ProcessInfo.processInfo.processIdentifier, expected: quartz)
+check(badgePanel.star.frame.size == CGSize(width: 12, height: 12) &&
+      badgePanel.backgroundColor.alphaComponent == 0 && !badgePanel.hasShadow,
+      "The icon is 12 points across on a clear, shadowless panel")
+check(visibility["painted"] as? Bool == true, "The genuine overlay paints a visible empty star")
+check(visibility["aboveCodex"] as? Bool == true && visibility["panelOnScreen"] as? Bool == true,
+      "WindowServer orders the real badge above a host window at the intended coordinates")
+for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+    badgePanel.appearance = NSAppearance(named: appearance)
+    for color: StarColor? in [nil, .blue] {
+        let star = badgePanel.star
+        star.color = color
+        badgePanel.displayIfNeeded()
+        let bitmap = star.bitmapImageRepForCachingDisplay(in: star.bounds)!
+        star.cacheDisplay(in: star.bounds, to: bitmap)
+        let w = bitmap.pixelsWide, h = bitmap.pixelsHigh
+        let corners = [(0,0), (0,h-1), (w-1,0), (w-1,h-1)]
+        let transparent = corners.allSatisfy { bitmap.colorAt(x: $0.0, y: $0.1)!.alphaComponent == 0 }
+        let middle = bitmap.colorAt(x: w/2, y: h/2)!.alphaComponent
+        check(transparent && (color == nil ? middle < 0.02 : middle > 0.95),
+              "The \(color == nil ? "outline" : "filled star") renders with transparent corners in \(appearance.rawValue)")
+    }
+}
+badgePanel.appearance = nil
+badgePanel.star.color = nil
+badgePanel.displayIfNeeded()
+let liveStack = WindowStack.current()
+let testPID = ProcessInfo.processInfo.processIdentifier
+let hostQuartz = SidebarGeometry.appKit(hostWindow.frame, primaryTop: NSScreen.screens.first!.frame.maxY)
+let badgePoint = CGPoint(x: quartz.midX, y: quartz.midY)
+let fixtureWindows = WindowStack(windows: liveStack.windows.filter {
+    $0.id == badgePanel.windowNumber || $0.id == hostWindow.windowNumber
+})
+check(fixtureWindows.hostWindow(pid: testPID, bounds: hostQuartz)?.id == hostWindow.windowNumber &&
+      fixtureWindows.exposes(hostWindow.windowNumber, at: badgePoint, badgeOwners: [testPID]),
+      "The macOS WindowServer reports the real badge over the correct test window")
+let fixtureExposed = liveStack.exposes(hostWindow.windowNumber, at: badgePoint, badgeOwners: [testPID])
+let obstructed = liveStack.windows.prefix { $0.id != hostWindow.windowNumber }.contains {
+    $0.id != badgePanel.windowNumber && $0.frame.contains(badgePoint)
+}
+check(fixtureExposed == !obstructed, "Any other window above the test fixture blocks its click target")
+if CommandLine.arguments.contains("--require-exposed-fixture") {
+    check(fixtureExposed, "The test star is exposed on the current desktop")
+    let titleSample = CGPoint(x: quartz.maxX + 5, y: quartz.midY)
+    let routing = badgePanel.pickerHitReport(above: testPID, titlePoint: titleSample)
+    check(routing["clickablePoints"] as? Int == 6 && routing["outsidePointsToCodex"] as? Int == 11 &&
+          routing["shapeRoutingValid"] as? Bool == true,
+          "macOS routes the center and arms to the star and all eleven surrounding points and the title to the host (\(routing))")
+    badgePanel.star.titleHovered = false
+    badgePanel.displayIfNeeded()
+    let idleRouting = badgePanel.pickerHitReport(above: testPID, titlePoint: titleSample)
+    check(idleRouting["shapeRoutingValid"] as? Bool == true,
+          "Only the star shape accepts a first click before hover draws the outline")
+}
+var mountedAtClick = mountedRows([4: otherRow])
+var offeredColors: [String] = []
+var trackingStates: [Bool] = []
+badgePanel.star.mayOpen = { mountedAtClick.stillContains(editable) }
+badgePanel.star.menuStateChanged = { trackingStates.append($0) }
+let menuObserver = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
+    guard let menu = note.object as? NSMenu, menu.title == "Chat marker" else { return }
+    offeredColors = menu.items.compactMap { $0.representedObject as? String }
+    let dismiss = Timer(timeInterval: 0.06, repeats: false) { _ in menu.cancelTrackingWithoutAnimation() }
+    RunLoop.main.add(dismiss, forMode: .eventTracking)
+}
+badgePanel.star.performClick(nil)
+check(trackingStates.isEmpty && offeredColors.isEmpty, "Clicking a star whose row has been replaced cannot open a picker")
+mountedAtClick = mountedRows([6: sameRow])
+let menuTimeout = Timer(timeInterval: 4, repeats: false) { _ in
+    fputs("FAIL  Native color menu tracking timed out\n", stderr)
+    exit(1)
+}
+RunLoop.main.add(menuTimeout, forMode: .eventTracking)
+badgePanel.star.performClick(nil)
+check(trackingStates == [true, false] && offeredColors == StarColor.allCases.map(\.rawValue),
+      "Clicking the live badge after its row remounts opens the six-color native menu")
+badgePanel.star.titleHovered = false
+func pressFixture(_ point: CGPoint) {
+    let location = badgePanel.star.convert(point, to: nil)
+    let down = NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: [],
+                                  timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: badgePanel.windowNumber,
+                                  context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+    badgePanel.sendEvent(down)
+}
+for point in badgePanel.samplePoints.inside {
+    let count = trackingStates.count
+    pressFixture(point)
+    check(trackingStates.count == count + 2 && offeredColors == StarColor.allCases.map(\.rawValue),
+          "Clicking the star at (\(Int(point.x)), \(Int(point.y))) opens all six colors")
+}
+let beforeOutside = trackingStates.count
+for point in badgePanel.samplePoints.outside { pressFixture(point) }
+check(trackingStates.count == beforeOutside, "No click in a transparent corner, notch or margin opens the menu")
+
+let editorSuite = "org.codexprojectstars.editor-test." + UUID().uuidString
+let editorDefaults = UserDefaults(suiteName: editorSuite)!
+defer { editorDefaults.removePersistentDomain(forName: editorSuite) }
+editorDefaults.set([keyA: "blue"], forKey: "projectChatStars.v1")
+let editorStore = StarStore(defaults: editorDefaults)
+let editor = MarkerSettingsController(store: editorStore)
+editor.setChats(visible: [keyA: "Field notes", keyB: "Revision checklist"], titles: [:])
+func selectInEditor(_ picker: NSPopUpButton, _ value: String) {
+    guard let item = picker.itemArray.first(where: { $0.representedObject as? String == value }),
+          let action = picker.action else { fatalError("Missing settings option \(value)") }
+    picker.select(item)
+    guard NSApp.sendAction(action, to: picker.target, from: picker) else { fatalError("Settings action failed") }
+}
+check(editorStore.preferences.standard == MarkerStyle() && editorStore.preferences.markers[keyA] == MarkerOverrides(color: .blue),
+      "Existing saved colors migrate with the original 12-point star")
+selectInEditor(editor.shapePicker, "heart")
+selectInEditor(editor.sizePicker, "16")
+selectInEditor(editor.colorPicker, "rose")
+check(editorStore.preferences.standard == MarkerStyle(shape: .heart, size: .medium, color: .rose) &&
+      editorStore.preferences.style(for: keyA) == MarkerStyle(shape: .heart, size: .medium, color: .blue),
+      "Standalone controls set defaults while preserving a previously chosen chat color")
+selectInEditor(editor.scopePicker, keyA)
+selectInEditor(editor.shapePicker, "moon")
+selectInEditor(editor.sizePicker, "20")
+editor.colorWell.color = NSColor(srgbRed: 0.2, green: 0.4, blue: 0.6, alpha: 0.2)
+_ = NSApp.sendAction(editor.colorWell.action!, to: editor.colorWell.target, from: editor.colorWell)
+let customMoon = MarkerStyle(shape: .moon, size: .large, color: .custom(0x336699))
+check(editorStore.preferences.style(for: keyA) == customMoon && editor.previewMarker.color?.tint.alphaComponent == 1 &&
+      StarStore(defaults: editorDefaults).preferences == editorStore.preferences,
+      "Chat-specific moon, size and opaque custom sRGB color persist after reopening")
+let customized = mountedRows([4: sameRow, 5: node("AXLink", "Other", frame: rowRect(140), url: base + uuidB)],
+                            preferences: editorStore.preferences)
+check(customized.rows.map(\.style) == [customMoon, editorStore.preferences.standard] &&
+      !customized.stillContains(editable, at: center),
+      "Two chats can have distinct shapes and sizes, and a stale star target cannot open the moon’s menu")
+selectInEditor(editor.shapePicker, "")
+check(editorStore.preferences.style(for: keyA) == MarkerStyle(shape: .heart, size: .large, color: .custom(0x336699)),
+      "Resetting one field inherits the default without disturbing other overrides")
+selectInEditor(editor.scopePicker, keyB)
+check(editorStore.preferences.markers[keyB] == nil, "Looking at an unmarked chat in Settings leaves it unmarked")
+editor.markButton.performClick(nil)
+check(editorStore.preferences.markers[keyB] == MarkerOverrides(), "Adding a marker in the app follows all three defaults")
+selectInEditor(editor.colorPicker, "violet")
+selectInEditor(editor.scopePicker, "")
+check(editorStore.preferences.style(for: keyB).color == .violet && editorStore.preferences.standard.color == .rose,
+      "A chat color chosen in the companion stays separate from the default")
+selectInEditor(editor.scopePicker, keyA)
+editor.markButton.performClick(nil)
+check(StarStore(defaults: editorDefaults).preferences.markers[keyA] == nil &&
+      StarStore(defaults: editorDefaults).marks[keyB] == .violet,
+      "Removing a migrated marker in Settings does not restore its old record")
+selectInEditor(editor.scopePicker, "")
+
+for shape in MarkerShape.allCases {
+    selectInEditor(editor.shapePicker, shape.rawValue)
+    for size in MarkerSize.allCases {
+        selectInEditor(editor.sizePicker, String(size.rawValue))
+        let snapshot = mountedRows([4: sameRow], preferences: editorStore.preferences)
+        let row = snapshot.rows[0]
+        editor.window?.contentView?.layoutSubtreeIfNeeded()
+        check(row.style.shape == shape && row.badge.width == size.points &&
+              editor.previewMarker.shape == shape && editor.previewMarker.frame.size == row.badge.size,
+              "Settings preview and production row agree for \(shape.name) at \(size.name)")
+        func accepts(_ p: CGPoint) -> Bool {
+            snapshot.stillContains(row, at: CGPoint(x: row.badge.minX + row.badge.width * p.x,
+                                                   y: row.badge.minY + row.badge.height * p.y))
+        }
+        check(shape.probes.inside.allSatisfy(accepts) && !shape.probes.outside.contains(where: accepts),
+              "Click validation follows the \(shape.name) silhouette at \(size.name)")
+        badgePanel.star.shape = row.style.shape
+        badgePanel.star.titleHovered = true
+        badgePanel.setFrame(CGRect(origin: CGPoint(x: 90, y: 124), size: row.badge.size), display: true)
+        badgePanel.star.mayOpen = { true }
+        for color: StarColor? in [nil, .violet] {
+            badgePanel.star.color = color
+            badgePanel.displayIfNeeded()
+            if CommandLine.arguments.contains("--require-exposed-fixture") {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.04))
+                let q = SidebarGeometry.appKit(badgePanel.frame, primaryTop: NSScreen.screens.first!.frame.maxY)
+                let routing = badgePanel.pickerHitReport(above: testPID, titlePoint: CGPoint(x: q.maxX + 8, y: q.midY))
+                check(routing["shapeRoutingValid"] as? Bool == true,
+                      "Native routing for \(color == nil ? "outlined" : "filled") \(shape.name) at \(size.name) (\(routing))")
+            }
+        }
+        if size == .regular {
+            menuTimeout.fireDate = Date().addingTimeInterval(4)
+            let before = trackingStates.count
+            pressFixture(badgePanel.samplePoints.inside[0])
+            for point in badgePanel.samplePoints.outside { pressFixture(point) }
+            check(trackingStates.count == before + 2, "Only a press on \(shape.name) opens the real menu")
+        }
+    }
+}
+check(SidebarGeometry.badge(for: CGRect(x: 16, y: 100, width: 150, height: 14), in: sidebar, size: .large)?.size ==
+      CGSize(width: 14, height: 14), "An oversized marker fits a compact row without reaching its neighbors")
+let inheritedButton = StarButton()
+inheritedButton.appColor = .rose
+inheritedButton.useAppColor = { editorStore.useDefaultColor(for: keyB) }
+let defaultItem = inheritedButton.colorMenu().item(withTitle: "Use app color (Rose)")!
+_ = NSApp.sendAction(defaultItem.action!, to: defaultItem.target, from: defaultItem)
+check(editorStore.preferences.markers[keyB]?.color == nil && editorStore.marks[keyB] == .rose,
+      "The sidebar's app-color action uses the same inheritable style as Settings")
+menuTimeout.invalidate()
+NotificationCenter.default.removeObserver(menuObserver)
+badgePanel.orderOut(nil)
+hostWindow.orderOut(nil)
+let preview = PreviewController(defaults: defaults)
+let button = preview.sampleButtons[0]
+preview.window?.contentView?.layoutSubtreeIfNeeded()
+check(button.frame.size == slot.size && button.colorMenu().minimumWidth >= 160,
+      "The sample uses the same 12-point star and native six-color menu")
+check(preview.sampleButtons.allSatisfy { $0.hidesUnusedOutline }, "The sample reserves an empty hover slot per row")
+func choose(_ title: String, on button: StarButton) {
+    guard let item = button.colorMenu().item(withTitle: title), let action = item.action,
+          NSApp.sendAction(action, to: item.target, from: item) else {
+        fputs("FAIL  No menu action for \(title)\n", stderr)
+        exit(1)
+    }
+}
+check(button.colorMenu().items.compactMap { $0.representedObject as? String } == StarColor.allCases.map(\.rawValue),
+      "The native picker offers every color")
+for color in StarColor.allCases {
+    choose(color.name, on: button)
+    check(button.color == color && button.colorMenu().item(withTitle: color.name)?.state == .on,
+          "Native menu applies \(color.name)")
+}
+check(PreviewController(defaults: defaults).sampleButtons[0].color == .violet,
+      "Reopening the sample restores the selected color")
+choose("Remove Star", on: button)
+check(button.color == nil && button.colorMenu().item(withTitle: "Remove Star") == nil,
+      "Native removal returns the outline")
+check(StarStore(defaults: defaults).marks == [keyB: .blue], "Sample actions never write to the real-star collection")
+let fresh = PreviewController(defaults: defaults)
+check(fresh.sampleButtons[0].color == nil && fresh.sampleButtons[1].color == .blue,
+      "Removal persists and neighboring sample rows keep their color")
+if let index = CommandLine.arguments.firstIndex(of: "--preview-png"), index + 1 < CommandLine.arguments.count {
+    selectInEditor(editor.shapePicker, "heart")
+    selectInEditor(editor.sizePicker, "16")
+    selectInEditor(editor.colorPicker, "rose")
+    guard let view = editor.window?.contentView else { exit(1) }
+    view.appearance = NSAppearance(named: .aqua)
+    view.layoutSubtreeIfNeeded()
+    guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
+    view.cacheDisplay(in: view.bounds, to: bitmap)
+    guard let background = NSGraphicsContext(bitmapImageRep: bitmap) else { exit(1) }
+    background.cgContext.setBlendMode(.destinationOver)
+    background.cgContext.setFillColor(CGColor(gray: 0.96, alpha: 1))
+    background.cgContext.fill(CGRect(x: 0, y: 0, width: bitmap.pixelsWide, height: bitmap.pixelsHigh))
+    guard let data = bitmap.representation(using: .png, properties: [:]) else { exit(1) }
+    try data.write(to: URL(fileURLWithPath: CommandLine.arguments[index + 1]))
+}
+print("\(checks) checks passed")

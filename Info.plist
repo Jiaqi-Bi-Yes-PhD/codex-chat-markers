@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>org.codexprojectstars.companion</string>
+    <key>CFBundleExecutable</key><string>MarkChatsInCodex</string>
+    <key>CFBundleName</key><string>Mark Chats in Codex</string>
+    <key>CFBundleDisplayName</key><string>Mark Chats in Codex</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>9</string>
+    <key>CFBundleShortVersionString</key><string>1.0.0</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>Locate project chats in Codex and display the markers you choose beside them.</string>
+</dict>
+</plist>

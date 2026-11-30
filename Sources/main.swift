@@ -1,0 +1,57 @@
+import AppKit
+
+let app = NSApplication.shared
+if let i = CommandLine.arguments.firstIndex(of: "--locate-chat") {
+    guard CommandLine.arguments.indices.contains(i + 1), let uuid = UUID(uuidString: CommandLine.arguments[i+1]) else { exit(2) }
+    app.setActivationPolicy(.prohibited)
+    let result = StarLocator.locate(uuid)
+    if let data = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]) {
+        print(String(decoding: data, as: UTF8.self))
+    }
+    exit(result["displayed"] as? Bool == true ? 0 : 1)
+}
+if CommandLine.arguments.contains("--check-sidebar") {
+    var report: [String: Any] = ["accessibility": AXIsProcessTrusted(), "visibleProjectChats": 0]
+    let front = NSWorkspace.shared.frontmostApplication
+    report["codexInFront"] = front?.bundleIdentifier == "com.openai.codex"
+    if AXIsProcessTrusted(), let front, front.bundleIdentifier == "com.openai.codex" {
+        let requestedID = CommandLine.arguments.compactMap(UUID.init(uuidString:)).first
+        let counts = ScanCounts(targetKey: requestedID.map(ChatIdentity.localKey))
+        let siblings = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+            .filter { $0.bundleURL?.standardizedFileURL == Bundle.main.bundleURL.standardizedFileURL }
+        let reader = SidebarReader(badgeOwners: Set(siblings.map(\.processIdentifier)))
+        let preferences = StarStore().preferences
+        let snapshot = reader.scan(pid: front.processIdentifier, counts: counts, preferences: preferences)
+        if requestedID != nil { report["target"] = counts.target }
+        report["structureCounts"] = counts.totals
+        report["visibleProjectChats"] = snapshot.rows.count
+        let refreshed = reader.scan(pid: front.processIdentifier, preferences: preferences)
+        report["validatedTargets"] = snapshot.rows.filter(refreshed.stillContains).count
+        if let row = snapshot.rows.first {
+            let suite = "org.codexprojectstars.check." + UUID().uuidString
+            if let prefs = UserDefaults(suiteName: suite) {
+                let store = StarStore(defaults: prefs)
+                let button = StarButton()
+                button.picked = { color in store.set(color, for: row.key); button.color = color }
+                func select(_ name: String) -> Bool {
+                    guard let item = button.colorMenu().item(withTitle: name), let action = item.action else { return false }
+                    return NSApp.sendAction(action, to: item.target, from: item)
+                }
+                report["isolatedPickerRoundTrip"] = select("Blue") &&
+                    StarStore(defaults: prefs).marks[row.key] == .blue &&
+                    select("Remove Star") && StarStore(defaults: prefs).marks.isEmpty
+                button.picked = nil
+                prefs.removePersistentDomain(forName: suite)
+            }
+        }
+        report["status"] = snapshot.status
+    }
+    if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) {
+        print(String(decoding: data, as: UTF8.self))
+    }
+    exit(0)
+}
+let delegate = AppDelegate()
+app.setActivationPolicy(.accessory)
+app.delegate = delegate
+app.run()
