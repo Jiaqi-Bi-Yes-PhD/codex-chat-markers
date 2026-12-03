@@ -267,7 +267,7 @@ private enum AX {
     }
 
     static func isNavigation(_ element: AXUIElement) -> Bool {
-        values(element, ["AXSubrole"]).first as? String == "AXLandmarkNavigation"
+        values(element, ["AXRole", "AXSubrole"]).contains { $0 as? String == "AXLandmarkNavigation" }
     }
 
     // Follow structural containers. A visible sidebar can be missed by point
@@ -280,10 +280,11 @@ private enum AX {
             cursor += 1
             let data = values(node, ["AXRole", "AXSubrole", "AXChildren", "AXPosition", "AXSize", "AXHidden", "AXDOMClassList"])
             guard data.count == 7, data[5] as? Bool != true, let role = data[0] as? String else { continue }
+            counts?.count("navigationRole." + role)
             let subrole = data[1] as? String ?? ""
             let frame = frame(position: data[3], size: data[4])
             let classes = data[6] as? [String] ?? []
-            let isSidebar = subrole == "AXLandmarkNavigation" || classes.contains("sidebar-navigation")
+            let isSidebar = role == "AXLandmarkNavigation" || subrole == "AXLandmarkNavigation" || classes.contains("sidebar-navigation")
             let inLeftColumn = frame.map { rect in
                 rect.width > 80 && rect.width <= max(420, bounds.width * 0.72) &&
                 rect.height >= min(180, bounds.height * 0.45) && rect.intersects(bounds) &&
@@ -297,14 +298,15 @@ private enum AX {
                 counts?.count("projectListRoots")
                 return ancestor
             }
-            guard ["AXWindow", "AXGroup", "AXSplitGroup", "AXScrollArea", "AXWebArea", "AXUnknown", "AXLayoutArea",
-                   "AXTabGroup", "AXTabPanel", "AXLayoutItem", "AXList", "AXBrowser", "AXDrawer"].contains(role),
+            guard !["AXStaticText", "AXTextField", "AXTextArea", "AXButton", "AXLink", "AXImage", "AXMenu",
+                    "AXToolbar", "AXSheet", "AXDialog"].contains(role),
                   !["AXLandmarkMain", "AXDocumentArticle", "AXApplicationDialog"].contains(subrole) else { continue }
             if let frame, !frame.isEmpty, frame.minX > bounds.minX + min(650, bounds.width * 0.58) { continue }
             let column = ancestor ?? (inLeftColumn ? node : nil)
             var children = data[2] as? [AXUIElement] ?? []
-            if children.isEmpty && ["AXWindow", "AXSplitGroup", "AXScrollArea"].contains(role) {
-                children = values(node, ["AXContents"]).first as? [AXUIElement] ?? []
+            if children.isEmpty {
+                children = values(node, ["AXContents", "AXVisibleChildren"]).compactMap { $0 as? [AXUIElement] }
+                    .first { !$0.isEmpty } ?? []
             }
             queue.append(contentsOf: children.map { ($0, column) })
         }
@@ -382,25 +384,52 @@ struct SidebarSnapshot {
 // The app serializes polling and the fresh scan used to validate a click.
 final class SidebarReader {
     private let badgeOwners: Set<pid_t>
+    private let requestsAccessibility: Bool
+    private var renderer = RendererAccessibility()
     private var lastPID: pid_t?
     private var lastWindow: AXUIElement?
     private var navigation: AXUIElement?
     private var catalog = ChatCatalog()
     private var lastCatalogRead = -Double.infinity
 
-    init(badgeOwners: Set<pid_t> = [ProcessInfo.processInfo.processIdentifier]) {
+    init(badgeOwners: Set<pid_t> = [ProcessInfo.processInfo.processIdentifier], requestsAccessibility: Bool = true) {
         self.badgeOwners = badgeOwners
+        self.requestsAccessibility = requestsAccessibility
+    }
+
+    func disconnect() {
+        let application = lastPID.flatMap { pid -> AXUIElement? in
+            guard NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.openai.codex" else { return nil }
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.25)
+            return app
+        }
+        renderer.disconnect { attribute in
+            if let application { AXUIElementSetAttributeValue(application, attribute.rawValue as CFString, kCFBooleanFalse) }
+        }
+        lastPID = nil
+        lastWindow = nil
+        navigation = nil
     }
 
     func scan(pid: pid_t, counts: ScanCounts? = nil, preferences: MarkerPreferences = MarkerPreferences()) -> SidebarSnapshot {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.25)
         if pid != lastPID {
-            // Chromium materializes its accessibility tree when an assistive client connects.
-            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            disconnect()
             lastPID = pid
-            lastWindow = nil
-            navigation = nil
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if requestsAccessibility {
+            renderer.connect(now: now, enabled: { attribute in
+                AX.values(app, [attribute.rawValue]).first as? Bool == true
+            }, request: { attribute in
+                AXUIElementSetAttributeValue(app, attribute.rawValue as CFString, kCFBooleanTrue)
+            })
+            for (attribute, result) in renderer.lastResult {
+                counts?.totals["rendererRequest." + attribute.rawValue] = Int(result.rawValue)
+            }
+            if let active = renderer.active { counts?.count("rendererActive." + active.rawValue) }
         }
         if AX.modalIsActive(in: app) { return SidebarSnapshot(rows: [], status: "Waiting for the Codex dialog to close") }
         let stack = WindowStack.current()
@@ -420,7 +449,10 @@ final class SidebarReader {
             counts?.count("candidateWindows")
             if let counts, counts.targetKey != nil { counts.target["hostWindowFrame"] = NSStringFromRect(bounds) }
             let cached = lastWindow.map { CFEqual($0, window) } == true ? navigation : nil
-            var nav = cached.flatMap { n in AX.frame(n).map { $0.intersects(bounds) } == true ? n : nil }
+            var nav = cached.flatMap { n in
+                AX.values(n, ["AXHidden"]).first as? Bool != true &&
+                    AX.frame(n).map { $0.intersects(bounds) } == true ? n : nil
+            }
             if nav == nil { nav = AX.navigation(in: window, bounds: bounds, counts: counts) }
             if nav == nil {
                 for fraction in [0.3, 0.68, 0.46] {
@@ -440,9 +472,9 @@ final class SidebarReader {
         }
         guard let (nav, sidebar, hostWindow) = root else {
             navigation = nil
-            return SidebarSnapshot(rows: [], status: "Waiting for the project sidebar")
+            let status = renderer.isConnecting(at: now) ? "Connecting to the Codex sidebar" : "Waiting for the project sidebar"
+            return SidebarSnapshot(rows: [], status: status)
         }
-        let now = ProcessInfo.processInfo.systemUptime
         if now - lastCatalogRead >= 12 {
             catalog = ChatCatalog.read(from: ChatCatalog.directory)
             lastCatalogRead = now

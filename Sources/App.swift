@@ -90,6 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer?.invalidate()
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
         if let localScrollMonitor { NSEvent.removeMonitor(localScrollMonitor) }
+        worker.sync { reader.disconnect() }
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         DistributedNotificationCenter.default().removeObserver(self)
     }
@@ -210,6 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         requested = false
         currentPID = nil
         clearRows()
+        worker.async { [reader] in reader.disconnect() }
         refreshTrust()
         status = "Live markers are off"
     }

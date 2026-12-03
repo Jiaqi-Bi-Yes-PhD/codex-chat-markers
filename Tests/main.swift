@@ -10,6 +10,47 @@ func check(_ ok: @autoclosure () -> Bool, _ label: String) {
     print("PASS  \(label)")
 }
 
+var renderer = RendererAccessibility()
+var rendererRequests: [RendererAccessibility.Attribute] = []
+func requestChromium(_ attribute: RendererAccessibility.Attribute) -> AXError {
+    rendererRequests.append(attribute)
+    return attribute == .manual ? .attributeUnsupported : .success
+}
+renderer.connect(now: 10, enabled: { _ in false }, request: requestChromium)
+renderer.connect(now: 10.8, enabled: { _ in false }, request: requestChromium)
+check(rendererRequests == [.manual, .enhanced] && renderer.active == .enhanced &&
+      renderer.isConnecting(at: 10.8) && !renderer.isConnecting(at: 13),
+      "A replacement Chromium renderer gets one enhanced accessibility request and time to load")
+var rendererReleases: [RendererAccessibility.Attribute] = []
+renderer.disconnect { rendererReleases.append($0) }
+renderer.disconnect { rendererReleases.append($0) }
+check(rendererReleases == [.enhanced], "Disconnecting releases only the request acquired by the companion")
+renderer.connect(now: 14, enabled: { $0 == .manual }, request: requestChromium)
+renderer.disconnect { rendererReleases.append($0) }
+check(rendererRequests == [.manual, .enhanced] && rendererReleases == [.enhanced],
+      "A renderer already enabled by another client is observed without a new request")
+rendererRequests.removeAll()
+func requestElectron(_ attribute: RendererAccessibility.Attribute) -> AXError {
+    rendererRequests.append(attribute)
+    return rendererRequests.count == 1 ? .cannotComplete : .success
+}
+renderer.connect(now: 20, enabled: { _ in false }, request: requestElectron)
+renderer.connect(now: 21, enabled: { _ in false }, request: requestElectron)
+renderer.connect(now: 23, enabled: { _ in false }, request: requestElectron)
+check(rendererRequests == [.manual, .manual] && renderer.active == .manual,
+      "A briefly unavailable Electron renderer reconnects with its original request")
+renderer.disconnect { rendererReleases.append($0) }
+check(rendererReleases == [.enhanced, .manual], "Restarting resets detection for the next desktop process")
+rendererRequests.removeAll()
+func requestUnavailable(_ attribute: RendererAccessibility.Attribute) -> AXError {
+    rendererRequests.append(attribute)
+    return .attributeUnsupported
+}
+renderer.connect(now: 30, enabled: { _ in false }, request: requestUnavailable)
+renderer.connect(now: 60, enabled: { _ in false }, request: requestUnavailable)
+check(rendererRequests == [.manual, .enhanced] && renderer.active == nil && !renderer.isConnecting(at: 60),
+      "A standard accessibility tree can still be read when both optional requests are unsupported")
+
 let uuidA = "00000000-0000-4000-8000-000000000001"
 let uuidB = "00000000-0000-4000-8000-000000000002"
 let base = "app://-/local/"

@@ -15,13 +15,26 @@ if CommandLine.arguments.contains("--check-sidebar") {
     let front = NSWorkspace.shared.frontmostApplication
     report["codexInFront"] = front?.bundleIdentifier == "com.openai.codex"
     if AXIsProcessTrusted(), let front, front.bundleIdentifier == "com.openai.codex" {
+        if let url = front.bundleURL {
+            report["codexVersion"] = Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        }
         let requestedID = CommandLine.arguments.compactMap(UUID.init(uuidString:)).first
-        let counts = ScanCounts(targetKey: requestedID.map(ChatIdentity.localKey))
         let siblings = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
-            .filter { $0.bundleURL?.standardizedFileURL == Bundle.main.bundleURL.standardizedFileURL }
-        let reader = SidebarReader(badgeOwners: Set(siblings.map(\.processIdentifier)))
+            .filter { $0.bundleURL?.standardizedFileURL == Bundle.main.bundleURL.standardizedFileURL &&
+                      $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+        let reader = SidebarReader(badgeOwners: Set(siblings.map(\.processIdentifier)),
+                                   requestsAccessibility: siblings.isEmpty)
+        defer { reader.disconnect() }
         let preferences = StarStore().preferences
-        let snapshot = reader.scan(pid: front.processIdentifier, counts: counts, preferences: preferences)
+        let deadline = ProcessInfo.processInfo.systemUptime + 4
+        var counts = ScanCounts(targetKey: requestedID.map(ChatIdentity.localKey))
+        var snapshot = reader.scan(pid: front.processIdentifier, counts: counts, preferences: preferences)
+        while snapshot.viewport == nil && ProcessInfo.processInfo.systemUptime < deadline &&
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == front.processIdentifier {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+            counts = ScanCounts(targetKey: requestedID.map(ChatIdentity.localKey))
+            snapshot = reader.scan(pid: front.processIdentifier, counts: counts, preferences: preferences)
+        }
         if requestedID != nil { report["target"] = counts.target }
         report["structureCounts"] = counts.totals
         report["visibleProjectChats"] = snapshot.rows.count

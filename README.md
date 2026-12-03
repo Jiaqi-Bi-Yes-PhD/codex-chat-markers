@@ -6,18 +6,18 @@ Mark Chats in Codex is an independent macOS menu-bar app. It uses the Accessibil
 
 ![Marker Settings showing a rose heart at 16 points](docs/marker-settings.png)
 
-## Install version 1.0.0
+## Install version 1.0.1
 
 Use macOS 13 or later with Xcode Command Line Tools and a Swift compiler. Run these commands in Terminal to build the tagged release and install it in your user Applications folder.
 
 ```sh
-git clone --branch v1.0.0 https://github.com/Jiaqi-Bi-Yes-PhD/codex-chat-markers.git
+git clone --branch v1.0.1 https://github.com/Jiaqi-Bi-Yes-PhD/codex-chat-markers.git
 cd codex-chat-markers
 ./build.sh "$HOME/Applications"
 open "$HOME/Applications/Mark Chats in Codex.app"
 ```
 
-If you downloaded the [release source archive](https://github.com/Jiaqi-Bi-Yes-PhD/codex-chat-markers/archive/refs/tags/v1.0.0.zip), open Terminal in the extracted folder and run the last two commands.
+If you downloaded the release source archive, open Terminal in the extracted folder and run the last two commands. [Source archive](https://github.com/Jiaqi-Bi-Yes-PhD/codex-chat-markers/archive/refs/tags/v1.0.1.zip)
 
 ## Try it locally
 
@@ -44,6 +44,8 @@ The build targets the current Mac’s architecture and signs the bundle locally.
 
 Version 1.0.0 was tested on macOS 26.6.2 with Codex desktop 26.1120.50957. Drawing, window transparency and click validation share the selected marker’s scaled silhouette. A marker fits inside the available indentation and row height. The crescent opening, heart cleft and bookmark notch pass clicks through to Codex. The initial default is a 12-point gold star.
 
+Version 1.0.1 supports both Electron and Chromium accessibility requests and reconnects when Codex starts a new desktop process. The compatibility fix was verified with Codex desktop 26.1123.92249. Version numbers are informational. The companion relies on the project sidebar that Codex exposes to macOS Accessibility, so changes to that structure can require a fix.
+
 The initial target is the English project sidebar in the macOS desktop app with bundle identifier `com.openai.codex`. A project must be expanded and its chat row visible. The companion recognizes project lists named **Chats in …**. For a row with a chat URL or UUID, it uses that ID directly. For a button, it matches the accessible title to local chat metadata for that project. Two button-only chats with the same title in the same project are skipped when their IDs are ambiguous. A cloud-only button whose title is absent from the local catalog is also skipped. App updates and other UI languages can require a matching change.
 
 For a count-only compatibility check, keep Codex in the foreground with a project expanded. Run the following from another terminal or with a short delay that lets you return to Codex. Use the path to the exact companion build you authorized.
@@ -55,7 +57,7 @@ open -n -g -W --stdout "$report" -a "$HOME/Applications/Mark Chats in Codex.app"
 cat "$report"
 ```
 
-`accessibility` and `codexInFront` should be true. `visibleProjectChats` counts eligible rows. `validatedTargets` counts rows that still match their chat, project and position on a second scan. `isolatedPickerRoundTrip` checks selecting Blue, restoring it, and removing it for one recognized row using temporary preferences. The report contains counts and structural role names. It omits titles, chat identifiers, project paths, and message text.
+`accessibility` and `codexInFront` should be true. `codexVersion` reports the detected desktop version. `visibleProjectChats` counts eligible rows. `validatedTargets` counts rows that still match their chat, project and position on a second scan. `isolatedPickerRoundTrip` checks selecting Blue, restoring it, and removing it for one recognized row using temporary preferences. The report contains counts and structural role names. It omits titles, chat identifiers, project paths, and message text.
 
 To locate one local chat, launch the authorized companion normally. Run its executable directly with `--locate-chat` and the chat UUID. If starting in Terminal, return to Codex during the short delay.
 
