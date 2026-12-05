@@ -60,7 +60,7 @@ struct SidebarNode<Element> {
     let url: URL?
     let children: [Element]
     var aliases: [String] = []
-    var titleFrame: CGRect?
+    var textFrames: [(String, CGRect)] = []
     var directKey: String?
     var control: AXUIElement?
     var clipsChildren = false
@@ -118,14 +118,19 @@ enum ProjectRows {
                 counts?.count(direct == nil ? "catalogMatches" : "directMatches")
                 var fallback = link
                 fallback.origin.x = max(sidebar.minX + 30, link.minX)
-                let anchor = node.titleFrame.flatMap { link.intersects($0) ? $0 : nil } ?? fallback
-                if node.titleFrame != nil { counts?.count("textAnchors") }
+                let expected = catalog.titlesByKey[key] ?? Set(labels.map(normalizedTitle))
+                let captions = catalog.titlesByKey[key] ?? Set(node.label.components(separatedBy: .newlines).map(normalizedTitle))
+                let titleFrame = node.textFrames.first { text, frame in
+                    captions.contains(normalizedTitle(text)) && frame.width >= 4 && frame.height >= 8 &&
+                        link.intersects(frame) && abs(link.midY - frame.midY) <= 5
+                }?.1
+                if titleFrame != nil { counts?.count("textAnchors") }
+                let anchor = titleFrame ?? fallback
                 let style = preferences.style(for: key)
                 guard let badge = SidebarGeometry.badge(for: link, in: sidebar, size: style.size,
                                                        titleStart: anchor.minX, clip: next.clip) else { continue }
                 if let counts, counts.targetKey == key { counts.target["badgeFrame"] = NSStringFromRect(badge) }
                 let hover = SidebarGeometry.hoverSlot(for: intersection, in: sidebar)
-                let expected = catalog.titlesByKey[key] ?? Set(labels.map(normalizedTitle))
                 let candidates = SidebarGeometry.hitPoints(in: intersection).map { point in
                     ProjectRow(key: key, link: link, hoverRegion: hover, badge: badge, hitPoint: point,
                                listName: list, expectedTitles: expected, control: node.control, style: style,
@@ -214,10 +219,11 @@ private enum AX {
         return names.compactMap { $0 as? String }.first { !$0.isEmpty } ?? ""
     }
 
-    static func sidebarNode(_ element: AXUIElement, inProject: Bool, viewport: CGRect? = nil) -> SidebarNode<AXUIElement>? {
+    static func sidebarNode(_ element: AXUIElement, inProject: Bool, viewport: CGRect?,
+                            coordinates: SidebarCoordinates) -> SidebarNode<AXUIElement>? {
         let data = values(element, ["AXRole", "AXPosition", "AXSize", "AXChildren", "AXHidden", "AXDOMClassList"])
         guard data.count == 6, data[4] as? Bool != true, let role = data[0] as? String else { return nil }
-        let bounds = frame(position: data[1], size: data[2])
+        let bounds = frame(position: data[1], size: data[2]).map(coordinates.screenFrame)
         var children = data[3] as? [AXUIElement] ?? []
         let outside = viewport.map { view in bounds.map { !$0.intersects(view) } ?? true } ?? false
         guard inProject, !outside, role == "AXButton" || role == "AXLink" else {
@@ -243,7 +249,7 @@ private enum AX {
         let url = (attrs[2] as? URL) ?? (attrs[2] as? String).flatMap(URL.init(string:))
         let raw = [attrs[0], attrs[1]].compactMap { $0 as? String }.filter { !$0.isEmpty }
         var aliases = raw.flatMap { $0.components(separatedBy: .newlines) }
-        var titleFrame: CGRect?
+        var textFrames: [(String, CGRect)] = []
         var candidates = children
         if let title = AX.element(attrs[5]) { candidates.insert(title, at: 0) }
         // Limit this lookup to labels inside one project-row control.
@@ -255,14 +261,14 @@ private enum AX {
             guard relative.count == 3 else { continue }
             if relative[0] as? String == "AXStaticText", let value = relative[1] as? String, !value.isEmpty {
                 aliases.append(value)
-                if titleFrame == nil { titleFrame = frame(child) }
+                if let bounds = frame(child) { textFrames.append((value, coordinates.screenFrame(bounds))) }
             } else if relative[0] as? String == "AXGroup" {
                 candidates.append(contentsOf: relative[2] as? [AXUIElement] ?? [])
             }
         }
         let direct = [attrs[3], attrs[4]].compactMap { $0 as? String }.compactMap(UUID.init(uuidString:)).first
         return SidebarNode(role: role, label: raw.first ?? "", frame: bounds, url: url, children: children,
-                           aliases: Array(Set(aliases)).sorted(), titleFrame: titleFrame,
+                           aliases: Array(Set(aliases)).sorted(), textFrames: textFrames,
                            directKey: direct.map(ChatIdentity.localKey), control: element)
     }
 
@@ -285,12 +291,14 @@ private enum AX {
             let frame = frame(position: data[3], size: data[4])
             let classes = data[6] as? [String] ?? []
             let isSidebar = role == "AXLandmarkNavigation" || subrole == "AXLandmarkNavigation" || classes.contains("sidebar-navigation")
-            let inLeftColumn = frame.map { rect in
+            let hasSidebarSize = frame.map { rect in
                 rect.width > 80 && rect.width <= max(420, bounds.width * 0.72) &&
-                rect.height >= min(180, bounds.height * 0.45) && rect.intersects(bounds) &&
-                rect.minX < bounds.minX + min(220, bounds.width * 0.26)
+                rect.height >= min(180, bounds.height * 0.45)
             } ?? false
-            if isSidebar && inLeftColumn {
+            let inLeftColumn = hasSidebarSize && (frame.map { rect in
+                rect.intersects(bounds) && rect.minX < bounds.minX + min(220, bounds.width * 0.26)
+            } ?? false)
+            if isSidebar && hasSidebarSize {
                 counts?.count("structuralNavigationRoots")
                 return node
             }
@@ -301,7 +309,6 @@ private enum AX {
             guard !["AXStaticText", "AXTextField", "AXTextArea", "AXButton", "AXLink", "AXImage", "AXMenu",
                     "AXToolbar", "AXSheet", "AXDialog"].contains(role),
                   !["AXLandmarkMain", "AXDocumentArticle", "AXApplicationDialog"].contains(subrole) else { continue }
-            if let frame, !frame.isEmpty, frame.minX > bounds.minX + min(650, bounds.width * 0.58) { continue }
             let column = ancestor ?? (inLeftColumn ? node : nil)
             var children = data[2] as? [AXUIElement] ?? []
             if children.isEmpty {
@@ -311,6 +318,28 @@ private enum AX {
             queue.append(contentsOf: children.map { ($0, column) })
         }
         return nil
+    }
+
+    static func rendererFrame(above navigation: AXUIElement, in window: AXUIElement) -> CGRect? {
+        var current: AXUIElement? = navigation
+        for _ in 0..<24 {
+            guard let node = current, !CFEqual(node, window) else { break }
+            let fields = values(node, ["AXRole", "AXPosition", "AXSize", "AXParent"])
+            guard fields.count == 4 else { break }
+            if fields[0] as? String == "AXWebArea" { return frame(position: fields[1], size: fields[2]) }
+            current = element(fields[3])
+        }
+        return nil
+    }
+
+    static func sidebarProbeFrame(in app: AXUIElement, at point: CGPoint, reportedSidebar: CGRect) -> CGRect? {
+        guard let hit = hit(app, point) else { return nil }
+        let fields = values(hit, ["AXRole", "AXPosition", "AXSize"])
+        guard fields.count == 3, let role = fields[0] as? String,
+              ["AXStaticText", "AXButton", "AXLink"].contains(role),
+              let rect = frame(position: fields[1], size: fields[2]),
+              (4...360).contains(rect.width), (8...48).contains(rect.height), reportedSidebar.intersects(rect) else { return nil }
+        return rect
     }
 
     static func modalIsActive(in app: AXUIElement) -> Bool {
@@ -325,7 +354,8 @@ private enum AX {
         } != nil
     }
 
-    static func titleHit(_ hit: AXUIElement, control: AXUIElement, row: ProjectRow) -> ProjectTitleHit? {
+    static func titleHit(_ hit: AXUIElement, control: AXUIElement, row: ProjectRow, at point: CGPoint,
+                         coordinates: SidebarCoordinates) -> ProjectTitleHit? {
         let fields = values(hit, ["AXRole", "AXPosition", "AXSize", "AXValue", "AXTitle", "AXDescription"])
         guard fields.count == 6, fields[0] as? String == "AXStaticText",
               let rect = frame(position: fields[1], size: fields[2]) else { return nil }
@@ -333,29 +363,43 @@ private enum AX {
         guard let project = firstAncestor(of: control, matching: isList),
               let hitList = firstAncestor(of: hit, matching: isList) else { return nil }
         let labels = fields[3...5].compactMap { ($0 as? String) ?? ($0 as? NSAttributedString)?.string }
-        return ProjectTitleHit(row: row.link, text: rect, point: row.hitPoint, sameList: CFEqual(project, hitList),
+        return ProjectTitleHit(row: row.link, text: coordinates.screenFrame(rect), point: point, sameList: CFEqual(project, hitList),
                                expected: row.expectedTitles, actual: labels)
     }
 
-    static func identifiesOverlap(_ row: ProjectRow, in app: AXUIElement) -> Bool {
+    static func identifiesOverlap(_ row: ProjectRow, in app: AXUIElement, coordinates: SidebarCoordinates) -> Bool {
         guard let control = row.control, let hit = AX.hit(app, row.hitPoint) else { return false }
         if firstAncestor(of: hit, matching: { CFEqual($0, control) }) != nil { return true }
-        return titleHit(hit, control: control, row: row)?.accepted == true
+        return titleHit(hit, control: control, row: row, at: row.hitPoint, coordinates: coordinates)?.accepted == true
     }
 
-    static func hitSummary(_ control: AXUIElement, in app: AXUIElement, row: ProjectRow) -> [String: Any] {
-        guard let hit = AX.hit(app, row.hitPoint) else { return ["hit": false] }
-        var result: [String: Any] = ["hit": true]
-        result["role"] = values(hit, ["AXRole"]).first as? String ?? "unknown"
-        if let frame = frame(hit) { result["frame"] = NSStringFromRect(frame) }
-        if let title = titleHit(hit, control: control, row: row) {
-            result["sameList"] = title.sameList
-            result["aligned"] = title.aligned
-            result["titleMatches"] = title.titleMatches
-            result["hasText"] = title.hasText
-            result["titleHitAccepted"] = title.accepted
+    static func hitSummary(_ control: AXUIElement, in app: AXUIElement, row: ProjectRow, clip: CGRect,
+                           coordinates: SidebarCoordinates) -> [String: Any] {
+        let points = [row.hitPoint] + SidebarGeometry.hitPoints(in: row.link.intersection(clip)).filter { $0 != row.hitPoint }
+        var fallback: [String: Any] = ["hit": false, "rowPositionConfirmed": false]
+        for point in points {
+            guard clip.contains(point), let hit = AX.hit(app, point) else { continue }
+            var result: [String: Any] = ["hit": true, "point": NSStringFromPoint(point), "rowPositionConfirmed": false]
+            result["role"] = values(hit, ["AXRole"]).first as? String ?? "unknown"
+            if let frame = frame(hit) {
+                result["reportedFrame"] = NSStringFromRect(frame)
+                result["frame"] = NSStringFromRect(coordinates.screenFrame(frame))
+            }
+            if let title = titleHit(hit, control: control, row: row, at: point, coordinates: coordinates) {
+                result["sameList"] = title.sameList
+                result["aligned"] = title.aligned
+                result["titleMatches"] = title.titleMatches
+                result["titleHitAccepted"] = title.accepted
+                result["rowPositionConfirmed"] = title.accepted && title.titleMatches
+            }
+            if firstAncestor(of: hit, matching: { CFEqual($0, control) }) != nil {
+                result["controlMatches"] = true
+                result["rowPositionConfirmed"] = true
+            }
+            if result["rowPositionConfirmed"] as? Bool == true { return result }
+            if fallback["hit"] as? Bool != true { fallback = result }
         }
-        return result
+        return fallback
     }
 }
 
@@ -363,6 +407,7 @@ struct SidebarSnapshot {
     let rows: [ProjectRow]
     let status: String
     var viewport: CGRect?
+    var hostWindow: DesktopWindow?
 
     func stillContains(_ previous: ProjectRow) -> Bool {
         stillContains(previous, at: nil)
@@ -383,12 +428,20 @@ struct SidebarSnapshot {
 
 // The app serializes polling and the fresh scan used to validate a click.
 final class SidebarReader {
+    private struct Geometry: Equatable {
+        let windowID: Int
+        let window: CGRect
+        let sidebar: CGRect
+        let renderer: CGRect?
+    }
+
     private let badgeOwners: Set<pid_t>
     private let requestsAccessibility: Bool
     private var renderer = RendererAccessibility()
     private var lastPID: pid_t?
     private var lastWindow: AXUIElement?
     private var navigation: AXUIElement?
+    private var alignment: (geometry: Geometry, coordinates: SidebarCoordinates)?
     private var catalog = ChatCatalog()
     private var lastCatalogRead = -Double.infinity
 
@@ -410,6 +463,7 @@ final class SidebarReader {
         lastPID = nil
         lastWindow = nil
         navigation = nil
+        alignment = nil
     }
 
     func scan(pid: pid_t, counts: ScanCounts? = nil, preferences: MarkerPreferences = MarkerPreferences()) -> SidebarSnapshot {
@@ -441,17 +495,17 @@ final class SidebarReader {
         for window in [AX.element(info[0]), AX.element(info[1])].compactMap({ $0 }) + (info[2] as? [AXUIElement] ?? []) {
             if !windows.contains(where: { CFEqual($0, window) }) { windows.append(window) }
         }
-        var root: (AXUIElement, CGRect, DesktopWindow)?
+        var root: (AXUIElement, CGRect, DesktopWindow, SidebarCoordinates)?
+        var awaitingAlignment = false
         for window in windows {
             guard let bounds = AX.frame(window), bounds.width > 160, bounds.height > 120,
                   let hostWindow = stack.hostWindow(pid: pid, bounds: bounds),
                   AX.values(window, ["AXMinimized"]).first as? Bool != true else { continue }
             counts?.count("candidateWindows")
-            if let counts, counts.targetKey != nil { counts.target["hostWindowFrame"] = NSStringFromRect(bounds) }
+            if let counts, counts.targetKey != nil { counts.target["hostWindowFrame"] = NSStringFromRect(hostWindow.frame) }
             let cached = lastWindow.map { CFEqual($0, window) } == true ? navigation : nil
             var nav = cached.flatMap { n in
-                AX.values(n, ["AXHidden"]).first as? Bool != true &&
-                    AX.frame(n).map { $0.intersects(bounds) } == true ? n : nil
+                AX.values(n, ["AXHidden"]).first as? Bool != true && AX.frame(n)?.isEmpty == false ? n : nil
             }
             if nav == nil { nav = AX.navigation(in: window, bounds: bounds, counts: counts) }
             if nav == nil {
@@ -462,16 +516,36 @@ final class SidebarReader {
                 }
             }
             guard let nav, let rect = AX.frame(nav) else { continue }
-            let visible = rect.intersection(bounds)
+            let geometry = Geometry(windowID: hostWindow.id, window: hostWindow.frame, sidebar: rect,
+                                    renderer: AX.rendererFrame(above: nav, in: window))
+            if let counts, counts.targetKey != nil {
+                counts.target["reportedSidebarFrame"] = NSStringFromRect(rect)
+                if let frame = geometry.renderer { counts.target["rendererFrame"] = NSStringFromRect(frame) }
+            }
+            let cachedCoordinates = alignment.flatMap { $0.geometry == geometry ? $0.coordinates : nil }
+            let coordinates = cachedCoordinates ?? SidebarCoordinates.resolve(window: hostWindow.frame, sidebar: rect,
+                renderer: geometry.renderer) { point in
+                    guard stack.exposes(hostWindow.id, at: point, badgeOwners: badgeOwners) else { return nil }
+                    return AX.sidebarProbeFrame(in: app, at: point, reportedSidebar: rect)
+                }
+            guard let coordinates else { awaitingAlignment = true; continue }
+            let visible = coordinates.screenFrame(rect).intersection(hostWindow.frame)
             guard visible.width > 64, visible.height > 36 else { continue }
             lastWindow = window
             navigation = nav
-            root = (nav, visible, hostWindow)
-            if let counts, counts.targetKey != nil { counts.target["sidebarFrame"] = NSStringFromRect(visible) }
+            alignment = (geometry, coordinates)
+            root = (nav, visible, hostWindow, coordinates)
+            if let counts, counts.targetKey != nil {
+                counts.target["sidebarFrame"] = NSStringFromRect(visible)
+                counts.target["rendererOffsetX"] = coordinates.offset.width
+                counts.target["rendererOffsetY"] = coordinates.offset.height
+            }
             break
         }
-        guard let (nav, sidebar, hostWindow) = root else {
+        guard let (nav, sidebar, hostWindow, coordinates) = root else {
+            if awaitingAlignment { return SidebarSnapshot(rows: [], status: "Waiting for the Codex sidebar to align") }
             navigation = nil
+            alignment = nil
             let status = renderer.isConnecting(at: now) ? "Connecting to the Codex sidebar" : "Waiting for the project sidebar"
             return SidebarSnapshot(rows: [], status: status)
         }
@@ -481,19 +555,20 @@ final class SidebarReader {
         }
         let viewport = counts?.targetKey == nil ? sidebar : nil
         let rows = ProjectRows.collect(from: nav, in: sidebar, counts: counts, catalog: catalog, preferences: preferences, read: {
-            AX.sidebarNode($0, inProject: $1, viewport: viewport)
+            AX.sidebarNode($0, inProject: $1, viewport: viewport, coordinates: coordinates)
         }, diagnoseHit: { control, row in
-            var details = AX.hitSummary(control, in: app, row: row)
+            var details = AX.hitSummary(control, in: app, row: row, clip: sidebar.intersection(row.hoverRegion),
+                                        coordinates: coordinates)
             details["hostExposedAtStar"] = stack.exposes(hostWindow.id, at: row.starPoint, badgeOwners: self.badgeOwners)
             details["hostExposedAcrossStar"] = stack.exposes(hostWindow.id, throughout: row.badge, badgeOwners: self.badgeOwners)
             details["hostExposedAtRow"] = stack.exposes(hostWindow.id, at: row.hitPoint, badgeOwners: self.badgeOwners)
             return details
-        }, resolveOverlap: { AX.identifiesOverlap($0, in: app) }) { _, row in
+        }, resolveOverlap: { AX.identifiesOverlap($0, in: app, coordinates: coordinates) }) { _, row in
             row.isExposed(in: stack, above: hostWindow, badgeOwners: badgeOwners)
         }
         let status = rows.isEmpty ? "Expand a project to show eligible chats" :
             "\(rows.count) visible project \(rows.count == 1 ? "chat" : "chats")"
-        return SidebarSnapshot(rows: rows, status: status, viewport: sidebar)
+        return SidebarSnapshot(rows: rows, status: status, viewport: sidebar, hostWindow: hostWindow)
     }
 
 }

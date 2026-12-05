@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var panels: [String: BadgePanel] = [:]
     private var rows: [ProjectRow] = []
     private var sidebarViewport: CGRect?
+    private var hostWindow: DesktopWindow?
     private var currentPID: pid_t?
     private var lastScan = 0.0
     private var scrollingUntil = 0.0
@@ -59,6 +60,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                            name: NSWorkspace.didActivateApplicationNotification, object: nil)
         center.addObserver(self, selector: #selector(foregroundChanged),
                            name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(foregroundChanged),
+                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let sidebarScroll: (NSEvent) -> Void = { [weak self] event in
             guard let self, self.currentPID != nil, !self.choosing, let viewport = self.sidebarViewport,
                   let top = NSScreen.screens.first?.frame.maxY,
@@ -93,6 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         worker.sync { reader.disconnect() }
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         DistributedNotificationCenter.default().removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -165,6 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let token = locateToken, let key = locateKey else { return }
         var report = latestTrace
         report["status"] = status
+        let positionConfirmed = (report["hitTest"] as? [String: Any])?["rowPositionConfirmed"] as? Bool == true
         var onScreen = false
         let target = rows.first { $0.key == key }
         if let pid = currentPID, let row = target, let panel = panels[key] {
@@ -175,7 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let sustained = visibilityStreak.isSustained(onScreen: onScreen, now: now)
         var pickerReady = false
-        if sustained, let row = target, let pid = currentPID, let panel = panels[key] {
+        if sustained, positionConfirmed, let row = target, let pid = currentPID, let panel = panels[key] {
             let hitReport = panel.pickerHitReport(above: pid, titlePoint: row.hitPoint)
             report.merge(hitReport) { _, new in new }
             pickerReady = hitReport["shapeRoutingValid"] as? Bool == true && canPick(row, pid: pid)
@@ -235,6 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func clearRows(keepingSidebar: Bool = false) {
         revision += 1
         if !keepingSidebar { sidebarViewport = nil }
+        hostWindow = nil
         visibilityStreak = VisibilityStreak()
         rows.removeAll()
         for panel in panels.values { panel.orderOut(nil) }
@@ -277,6 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard self.requested, !self.choosing, generation == self.revision, self.currentPID == pid,
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
                 self.rows = snapshot.rows
+                self.hostWindow = snapshot.hostWindow
                 if snapshot.viewport != nil {
                     let grouped = Dictionary(grouping: snapshot.rows, by: \.title)
                     let names = Dictionary(uniqueKeysWithValues: snapshot.rows.filter { !$0.title.isEmpty }.map { row in
@@ -305,6 +312,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func showBadges(pid: pid_t) {
         guard let primaryTop = NSScreen.screens.first?.frame.maxY else { return }
+        if let hostWindow, !WindowStack.current().stillContains(hostWindow) {
+            clearRows()
+            return
+        }
         let pointer = NSEvent.mouseLocation
         var visible = Set<String>()
         for row in rows {

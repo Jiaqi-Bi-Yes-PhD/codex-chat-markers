@@ -37,6 +37,10 @@ struct WindowStack {
         }
     }
 
+    func stillContains(_ window: DesktopWindow) -> Bool {
+        windows.contains { $0.id == window.id && $0.pid == window.pid && $0.frame == window.frame }
+    }
+
     func exposes(_ hostID: Int, at point: CGPoint, badgeOwners: Set<pid_t>) -> Bool {
         windows.first { $0.frame.contains(point) && !$0.isStarButton(ownedBy: badgeOwners) }?.id == hostID
     }

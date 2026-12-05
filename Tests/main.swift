@@ -79,6 +79,46 @@ restored.set(nil, for: keyA)
 check(StarStore(defaults: defaults).marks == [keyB: .blue], "Removing one star preserves the other")
 
 let sidebar = CGRect(x: 0, y: 50, width: 250, height: 230)
+let oldWindow = CGRect(x: 0, y: 29, width: 1440, height: 903)
+let oldSidebar = CGRect(x: 57, y: 80, width: 262, height: 852)
+let reportedRows = (0..<22).map { index in
+    CGRect(x: 101, y: 155 + index * 34, width: 198, height: 23)
+}
+func rowHit(at point: CGPoint, offset: CGSize) -> CGRect? {
+    reportedRows.first { $0.offsetBy(dx: offset.width, dy: offset.height).contains(point) }
+}
+let movedWindow = oldWindow.offsetBy(dx: 0, dy: 175)
+let movedOffset = CGSize(width: 0, height: 175)
+let aligned = SidebarCoordinates.resolve(window: movedWindow, sidebar: oldSidebar, renderer: oldWindow) {
+    rowHit(at: $0, offset: movedOffset)
+}
+check(aligned?.offset == movedOffset, "A 175-point window move is corrected while Chromium still reports the old frame")
+let misplacedRow = CGRect(x: 101, y: 459, width: 198, height: 23)
+let correctedRow = aligned!.screenFrame(misplacedRow)
+check(SidebarGeometry.badge(for: correctedRow, in: aligned!.screenFrame(oldSidebar), size: .medium) ==
+      CGRect(x: 71, y: 638, width: 16, height: 16),
+      "The corrected star sits in the moved row's left gutter")
+let secondaryOffset = CGSize(width: -1600, height: -42)
+let secondaryWindow = oldWindow.offsetBy(dx: secondaryOffset.width, dy: secondaryOffset.height)
+check(SidebarCoordinates.resolve(window: secondaryWindow, sidebar: oldSidebar, renderer: oldWindow) {
+    rowHit(at: $0, offset: secondaryOffset)
+}?.offset == secondaryOffset, "Window coordinates realign across nonoverlapping displays on both axes")
+check(SidebarCoordinates.resolve(window: oldWindow, sidebar: oldSidebar, renderer: oldWindow) {
+    rowHit(at: $0, offset: .zero)
+} == .screen, "Current sidebar coordinates are used without shifting them again")
+check(SidebarCoordinates.resolve(window: movedWindow, sidebar: oldSidebar, renderer: movedWindow) {
+    rowHit(at: $0, offset: movedOffset)
+}?.offset == movedOffset, "Hit-tested row edges recover stale sidebar coordinates even when a wrapper has already moved")
+check(SidebarCoordinates.resolve(window: movedWindow, sidebar: oldSidebar, renderer: oldWindow) { _ in nil }?.offset == movedOffset,
+      "A sidebar that still fills the old renderer window aligns even without compact accessibility hits")
+let floatingSidebar = oldSidebar.insetBy(dx: 0, dy: 40)
+check(SidebarCoordinates.resolve(window: movedWindow, sidebar: floatingSidebar, renderer: oldWindow) { _ in nil } == nil,
+      "An unverified window offset does not draw markers over unrelated rows")
+check(SidebarCoordinates.resolve(window: movedWindow, sidebar: oldSidebar, renderer: nil) { _ in nil } == nil,
+      "Missing renderer evidence does not justify drawing in a sidebar extending beyond its native window")
+check(SidebarCoordinates.resolve(window: oldWindow, sidebar: oldSidebar, renderer: oldWindow) { _ in nil } == .screen,
+      "A generic accessibility group does not hide markers in an aligned window")
+
 func rowRect(_ y: CGFloat) -> CGRect { CGRect(x: 36, y: y, width: 170, height: 24) }
 func node(_ role: String, _ label: String = "", frame: CGRect? = nil, url: String? = nil,
           children: [Int] = []) -> SidebarNode<Int> {
@@ -188,6 +228,13 @@ let siblings = ProjectRows.collect(from: 0, in: sidebar, catalog: catalog, read:
                                expected: row.expectedTitles, actual: ["Notes"]).accepted
 }
 check(siblings.map(\.key) == [keyA], "The project traversal resolves a decorated button through its sibling title")
+var decorated = node("AXButton", "Notes", frame: titleRow)
+decorated.textFrames = [("5m", CGRect(x: 174, y: 100, width: 20, height: 18)), ("Notes", titleText)]
+tree[4] = decorated
+let decoratedRows = ProjectRows.collect(from: 0, in: sidebar, catalog: catalog, read: { id, _ in tree[id] },
+                                        visible: { _, _ in true })
+check(decoratedRows.first?.badge == siblings.first?.badge,
+      "A timestamp exposed before the title does not pull the marker across the row")
 var hoverPasses = 0
 let trailingPointer = CGPoint(x: titleRow.maxX - 4, y: titleRow.midY)
 for frame in [titleRow, actionRow, titleRow, actionRow, titleRow, actionRow] {
@@ -216,6 +263,10 @@ check(SidebarGeometry.badge(for: actionRow.offsetBy(dx: 30, dy: 22), in: sidebar
 let badgeWindow = DesktopWindow(id: 101, pid: 11, layer: NSWindow.Level.floating.rawValue, frame: slot)
 let exposed = WindowStack(windows: [badgeWindow, desktop])
 let center = CGPoint(x: slot.midX, y: slot.midY)
+let repositioned = DesktopWindow(id: desktop.id, pid: desktop.pid, layer: desktop.layer,
+                                 frame: desktop.frame.offsetBy(dx: 0, dy: 175))
+check(exposed.stillContains(desktop) && !WindowStack(windows: [repositioned]).stillContains(desktop),
+      "Cached marker geometry expires when the same native window moves")
 check(exposed.hostWindow(pid: 10, bounds: desktop.frame.offsetBy(dx: 0.5, dy: -0.5))?.id == desktop.id &&
       exposed.hostWindow(pid: 11, bounds: desktop.frame) == nil &&
       exposed.hostWindow(pid: 10, bounds: desktop.frame.offsetBy(dx: 50, dy: 0)) == nil,
