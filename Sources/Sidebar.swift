@@ -107,7 +107,9 @@ enum ProjectRows {
             let list = isProject ? node.label : next.list
             if node.role == "AXList" && !node.label.isEmpty { counts?.count("namedLists") }
             if isProject { counts?.count("projectLists") }
-            if node.expanded == false && (isProject || (node.frame?.height ?? 0) < 8) { continue }
+            // Chromium can report AXExpanded as false on visible project lists.
+            // A collapsed list also lacks enough visible height for a marker.
+            if node.expanded == false && (node.frame?.height ?? 0) < 8 { continue }
             if node.role == "AXLink" || node.role == "AXButton" {
                 guard let list, let link = node.frame else { continue }
                 let labels = ([node.label] + node.aliases).filter { !$0.isEmpty }
