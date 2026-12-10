@@ -46,6 +46,8 @@ Version 1.0.0 was tested on macOS 26.6.2 with Codex desktop 26.1120.50957. Drawi
 
 Version 1.0.1 supports both Electron and Chromium accessibility requests and reconnects when Codex starts a new desktop process. The compatibility fix was verified with Codex desktop 26.1123.92249. Version numbers are informational. The companion relies on the project sidebar that Codex exposes to macOS Accessibility, so changes to that structure can require a fix.
 
+Version 1.0.3 fits markers to the space beside each title in a compact sidebar. It follows the updated scroll viewport and hides markers for collapsed projects even when Codex keeps their rows in its accessibility tree.
+
 The initial target is the English project sidebar in the macOS desktop app with bundle identifier `com.openai.codex`. A project must be expanded and its chat row visible. The companion recognizes project lists named **Chats in …**. For a row with a chat URL or UUID, it uses that ID directly. For a button, it matches the accessible title to local chat metadata for that project. Two button-only chats with the same title in the same project are skipped when their IDs are ambiguous. A cloud-only button whose title is absent from the local catalog is also skipped. App updates and other UI languages can require a matching change.
 
 For a count-only compatibility check, keep Codex in the foreground with a project expanded. Run the following from another terminal or with a short delay that lets you return to Codex. Use the path to the exact companion build you authorized.
@@ -66,7 +68,7 @@ sleep 4
 "$HOME/Applications/Mark Chats in Codex.app/Contents/MacOS/MarkChatsInCodex" --locate-chat "<chat-UUID>"
 ```
 
-The running menu-bar app shows the chat's marker for one minute. A successful report requires at least five fresh scans of that chat and five seconds of continuous visibility. It checks where macOS routes clicks inside and outside the selected shape, including its cutouts and the chat title. The report includes the shape, actual size, display name and icon bounds.
+The running menu-bar app shows the chat's marker for one minute. A successful report requires at least five fresh scans of that chat and five seconds of continuous visibility. It confirms the intended row at the marker's position and checks where macOS routes clicks inside and outside the selected shape, including its cutouts and the chat title. The report includes the shape, actual size, display name and icon bounds.
 
 ## Storage and adaptation
 

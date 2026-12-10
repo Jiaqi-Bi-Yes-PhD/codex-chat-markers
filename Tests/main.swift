@@ -161,6 +161,26 @@ tree[12] = scroll
 let clippedRows = ProjectRows.collect(from: 12, in: sidebar, read: { id, _ in tree[id] }, visible: { _, _ in true })
 check(clippedRows.map(\.key).contains(keyB) && !clippedRows.map(\.key).contains(keyA),
       "A project scroller clips its offscreen chat and its star")
+var fadedScroll = node("AXGroup", frame: scroll.frame, children: [3])
+fadedScroll.clipsChildren = ProjectRows.clipsChildren(role: "AXGroup", classes: ["vertical-scroll-fade-mask"])
+tree[12] = fadedScroll
+let fadedRows = ProjectRows.collect(from: 12, in: sidebar, read: { id, _ in tree[id] }, visible: { _, _ in true })
+check(fadedRows.map(\.key) == [keyB], "The new sidebar's fade viewport clips offscreen markers when exposed as a group")
+
+var collapsedMount = node("AXList", "Chats in Field notes", frame: sidebar, children: [4, 5])
+collapsedMount.expanded = false
+tree[13] = collapsedMount
+check(ProjectRows.collect(from: 13, in: sidebar, read: { id, _ in tree[id] }, visible: { _, _ in true }).isEmpty,
+      "Collapsed projects hide markers while their rows remain mounted")
+
+let roomyRow = tree[4]
+tree[4] = node("AXLink", "Notes", frame: CGRect(x: 9, y: 100, width: 170, height: 24), url: base + uuidA)
+check(collect().first?.badge.width == 9 && collect().first?.badge.maxX == 9,
+      "Markers shrink to the available gutter in a compact sidebar")
+tree[4] = node("AXLink", "Notes", frame: CGRect(x: 6, y: 100, width: 170, height: 24), url: base + uuidA)
+check(collect().map(\.key) == [keyB], "A gutter too narrow for the marker leaves the chat title clear")
+tree[4] = roomyRow
+
 tree[4] = node("AXLink", "Renamed chat", frame: rowRect(108), url: base + uuidA)
 check(collect().first?.key == keyA && collect().first?.link == rowRect(108),
       "Renaming and moving a row preserve its star identity")

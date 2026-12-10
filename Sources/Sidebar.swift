@@ -64,6 +64,7 @@ struct SidebarNode<Element> {
     var directKey: String?
     var control: AXUIElement?
     var clipsChildren = false
+    var expanded: Bool?
 }
 
 final class ScanCounts {
@@ -77,6 +78,13 @@ final class ScanCounts {
 enum ProjectRows {
     static func isProjectList(role: String, label: String) -> Bool {
         role == "AXList" && label.hasPrefix("Chats in ") && label.count > "Chats in ".count
+    }
+
+    static func clipsChildren(role: String, classes: [String]) -> Bool {
+        if role == "AXScrollArea" { return true }
+        return role == "AXGroup" && classes.contains {
+            ["overflow-y-auto", "overflow-y-scroll", "overflow-auto", "vertical-scroll-fade-mask"].contains($0)
+        }
     }
 
     // Begin at the navigation landmark, carry the visible clip through the
@@ -99,6 +107,7 @@ enum ProjectRows {
             let list = isProject ? node.label : next.list
             if node.role == "AXList" && !node.label.isEmpty { counts?.count("namedLists") }
             if isProject { counts?.count("projectLists") }
+            if node.expanded == false && (isProject || (node.frame?.height ?? 0) < 8) { continue }
             if node.role == "AXLink" || node.role == "AXButton" {
                 guard let list, let link = node.frame else { continue }
                 let labels = ([node.label] + node.aliases).filter { !$0.isEmpty }
@@ -116,8 +125,6 @@ enum ProjectRows {
                 guard intersection.width >= 4, intersection.height >= 8 else { continue }
                 counts?.count("visibleProjectControls")
                 counts?.count(direct == nil ? "catalogMatches" : "directMatches")
-                var fallback = link
-                fallback.origin.x = max(sidebar.minX + 30, link.minX)
                 let expected = catalog.titlesByKey[key] ?? Set(labels.map(normalizedTitle))
                 let captions = catalog.titlesByKey[key] ?? Set(node.label.components(separatedBy: .newlines).map(normalizedTitle))
                 let titleFrame = node.textFrames.first { text, frame in
@@ -125,10 +132,9 @@ enum ProjectRows {
                         link.intersects(frame) && abs(link.midY - frame.midY) <= 5
                 }?.1
                 if titleFrame != nil { counts?.count("textAnchors") }
-                let anchor = titleFrame ?? fallback
                 let style = preferences.style(for: key)
                 guard let badge = SidebarGeometry.badge(for: link, in: sidebar, size: style.size,
-                                                       titleStart: anchor.minX, clip: next.clip) else { continue }
+                                                       titleStart: titleFrame?.minX, clip: next.clip) else { continue }
                 if let counts, counts.targetKey == key { counts.target["badgeFrame"] = NSStringFromRect(badge) }
                 let hover = SidebarGeometry.hoverSlot(for: intersection, in: sidebar)
                 let candidates = SidebarGeometry.hitPoints(in: intersection).map { point in
@@ -228,21 +234,19 @@ private enum AX {
         let outside = viewport.map { view in bounds.map { !$0.intersects(view) } ?? true } ?? false
         guard inProject, !outside, role == "AXButton" || role == "AXLink" else {
             let label = role == "AXList" ? listLabel(element) : ""
-            var clip = role == "AXScrollArea"
+            let clip = ProjectRows.clipsChildren(role: role, classes: data[5] as? [String] ?? [])
+            var expanded: Bool?
             if role == "AXList" || role == "AXScrollArea" {
                 let fields = values(element, ["AXVisibleChildren", "AXExpanded"])
                 if fields.count == 2 {
-                    if role == "AXList", fields[1] as? Bool == false, (bounds?.height ?? 0) < 8 {
-                        children = []
-                    } else if children.isEmpty, let visible = fields[0] as? [AXUIElement] {
+                    if role == "AXList" { expanded = fields[1] as? Bool }
+                    if children.isEmpty, let visible = fields[0] as? [AXUIElement] {
                         children = visible
                     }
                 }
-            } else if role == "AXGroup", let classes = data[5] as? [String] {
-                clip = classes.contains("overflow-y-auto") || classes.contains("overflow-y-scroll") || classes.contains("overflow-auto")
             }
             return SidebarNode(role: role, label: label,
-                               frame: bounds, url: nil, children: children, clipsChildren: clip)
+                               frame: bounds, url: nil, children: children, clipsChildren: clip, expanded: expanded)
         }
         let attrs = values(element, ["AXTitle", "AXDescription", "AXURL", "AXIdentifier", "AXDOMIdentifier", "AXTitleUIElement"])
         guard attrs.count == 6 else { return nil }
@@ -554,6 +558,7 @@ final class SidebarReader {
             lastCatalogRead = now
         }
         let viewport = counts?.targetKey == nil ? sidebar : nil
+        var coveredRows = false
         let rows = ProjectRows.collect(from: nav, in: sidebar, counts: counts, catalog: catalog, preferences: preferences, read: {
             AX.sidebarNode($0, inProject: $1, viewport: viewport, coordinates: coordinates)
         }, diagnoseHit: { control, row in
@@ -564,10 +569,16 @@ final class SidebarReader {
             details["hostExposedAtRow"] = stack.exposes(hostWindow.id, at: row.hitPoint, badgeOwners: self.badgeOwners)
             return details
         }, resolveOverlap: { AX.identifiesOverlap($0, in: app, coordinates: coordinates) }) { _, row in
-            row.isExposed(in: stack, above: hostWindow, badgeOwners: badgeOwners)
+            let exposed = row.isExposed(in: stack, above: hostWindow, badgeOwners: badgeOwners)
+            if !exposed { coveredRows = true }
+            return exposed
         }
-        let status = rows.isEmpty ? "Expand a project to show eligible chats" :
-            "\(rows.count) visible project \(rows.count == 1 ? "chat" : "chats")"
+        let status: String
+        if rows.isEmpty {
+            status = coveredRows ? "Project chats are out of view" : "Expand a project to show eligible chats"
+        } else {
+            status = "\(rows.count) visible project \(rows.count == 1 ? "chat" : "chats")"
+        }
         return SidebarSnapshot(rows: rows, status: status, viewport: sidebar, hostWindow: hostWindow)
     }
 
