@@ -49,10 +49,6 @@ enum SidebarGeometry {
         CGRect(x: rect.minX, y: primaryTop - rect.maxY, width: rect.width, height: rect.height)
     }
 
-    static func scrollMovesSidebar(dx: CGFloat, dy: CGFloat, pointer: CGPoint, viewport: CGRect) -> Bool {
-        (dx != 0 || dy != 0) && viewport.contains(pointer)
-    }
-
     static func badge(for row: CGRect, in sidebar: CGRect, size requested: MarkerSize = .regular,
                       titleStart: CGFloat? = nil, clip: CGRect? = nil) -> CGRect? {
         let right = min(sidebar.maxX, titleStart ?? row.minX).rounded(.down)
@@ -69,6 +65,43 @@ enum SidebarGeometry {
 
     static func hoverSlot(for visibleRow: CGRect, in sidebar: CGRect) -> CGRect {
         CGRect(x: sidebar.minX, y: visibleRow.minY, width: sidebar.width, height: visibleRow.height)
+    }
+}
+
+struct SidebarScrollMotion {
+    private var wheelStartedInSidebar: Bool?
+    private var scrollbarPressed = false
+    private(set) var draggingScrollbar = false
+
+    mutating func wheel(dx: CGFloat, dy: CGFloat, point: CGPoint, viewport: CGRect,
+                        phase: NSEvent.Phase, momentum: NSEvent.Phase) -> Bool {
+        if momentum.isEmpty && (phase.isEmpty || phase.contains(.began) || wheelStartedInSidebar == nil) {
+            wheelStartedInSidebar = viewport.contains(point)
+        }
+        let moved = (dx != 0 || dy != 0) && wheelStartedInSidebar == true
+        if momentum.contains(.ended) || momentum.contains(.cancelled) || phase.contains(.cancelled) {
+            wheelStartedInSidebar = nil
+        }
+        return moved
+    }
+
+    mutating func mouse(_ type: NSEvent.EventType, point: CGPoint, viewport: CGRect) -> Bool {
+        switch type {
+        case .leftMouseDown:
+            scrollbarPressed = viewport.contains(point) && point.x >= viewport.maxX - 14
+            draggingScrollbar = false
+            return false
+        case .leftMouseDragged:
+            draggingScrollbar = scrollbarPressed
+            return draggingScrollbar
+        case .leftMouseUp:
+            let moved = draggingScrollbar
+            scrollbarPressed = false
+            draggingScrollbar = false
+            return moved
+        default:
+            return false
+        }
     }
 }
 

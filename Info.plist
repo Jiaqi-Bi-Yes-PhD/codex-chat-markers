@@ -7,7 +7,7 @@
     <key>CFBundleName</key><string>Mark Chats in Codex</string>
     <key>CFBundleDisplayName</key><string>Mark Chats in Codex</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>14</string>
+    <key>CFBundleVersion</key><string>15</string>
     <key>CFBundleShortVersionString</key><string>1.0.3</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>

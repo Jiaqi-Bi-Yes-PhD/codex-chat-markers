@@ -24,6 +24,27 @@ struct ProjectRow {
     }
 }
 
+struct SidebarPositions {
+    private struct Location: Equatable {
+        let project: String
+        let badge: CGRect
+    }
+
+    private var confirmed: [String: Location] = [:]
+
+    mutating func alignedRows(_ rows: [ProjectRow], check: (ProjectRow) -> Bool) -> [ProjectRow] {
+        var visible: [String: Location] = [:]
+        let aligned = rows.filter { row in
+            let location = Location(project: row.listName, badge: row.badge)
+            guard confirmed[row.key] == location || check(row) else { return false }
+            visible[row.key] = location
+            return true
+        }
+        confirmed = visible
+        return aligned
+    }
+}
+
 // Chromium sometimes hit-tests a text sibling even though the pointer is
 // directly over the chat button. Match it to one line in the same AX list.
 struct ProjectTitleHit {
@@ -379,6 +400,18 @@ private enum AX {
         return titleHit(hit, control: control, row: row, at: row.hitPoint, coordinates: coordinates)?.accepted == true
     }
 
+    static func confirmsPosition(of row: ProjectRow, in app: AXUIElement, coordinates: SidebarCoordinates) -> Bool {
+        guard let control = row.control else { return false }
+        let visibleRow = row.link.intersection(row.hoverRegion)
+        return SidebarGeometry.hitPoints(in: visibleRow).contains { point in
+            guard let hit = AX.hit(app, point), let bounds = frame(hit), bounds.height <= max(row.link.height * 2, 48),
+                  coordinates.screenFrame(bounds).insetBy(dx: -2, dy: -2).contains(point) else { return false }
+            if firstAncestor(of: hit, matching: { CFEqual($0, control) }) != nil { return true }
+            guard let title = titleHit(hit, control: control, row: row, at: point, coordinates: coordinates) else { return false }
+            return title.accepted && title.titleMatches
+        }
+    }
+
     static func hitSummary(_ control: AXUIElement, in app: AXUIElement, row: ProjectRow, clip: CGRect,
                            coordinates: SidebarCoordinates) -> [String: Any] {
         let points = [row.hitPoint] + SidebarGeometry.hitPoints(in: row.link.intersection(clip)).filter { $0 != row.hitPoint }
@@ -448,6 +481,8 @@ final class SidebarReader {
     private var lastWindow: AXUIElement?
     private var navigation: AXUIElement?
     private var alignment: (geometry: Geometry, coordinates: SidebarCoordinates)?
+    private var scrollContext: (revision: Int, windowID: Int)?
+    private var scrollPositions = SidebarPositions()
     private var catalog = ChatCatalog()
     private var lastCatalogRead = -Double.infinity
 
@@ -470,9 +505,12 @@ final class SidebarReader {
         lastWindow = nil
         navigation = nil
         alignment = nil
+        scrollContext = nil
+        scrollPositions = SidebarPositions()
     }
 
-    func scan(pid: pid_t, counts: ScanCounts? = nil, preferences: MarkerPreferences = MarkerPreferences()) -> SidebarSnapshot {
+    func scan(pid: pid_t, counts: ScanCounts? = nil, preferences: MarkerPreferences = MarkerPreferences(),
+              afterScroll scroll: Int? = nil) -> SidebarSnapshot {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.25)
         if pid != lastPID {
@@ -575,13 +613,28 @@ final class SidebarReader {
             if !exposed { coveredRows = true }
             return exposed
         }
-        let status: String
-        if rows.isEmpty {
-            status = coveredRows ? "Project chats are out of view" : "Expand a project to show eligible chats"
+        let alignedRows: [ProjectRow]
+        if let scroll {
+            if scrollContext?.revision != scroll || scrollContext?.windowID != hostWindow.id {
+                scrollContext = (scroll, hostWindow.id)
+                scrollPositions = SidebarPositions()
+            }
+            alignedRows = scrollPositions.alignedRows(rows) { AX.confirmsPosition(of: $0, in: app, coordinates: coordinates) }
+            counts?.totals["positionsConfirmedAfterScroll"] = alignedRows.count
         } else {
-            status = "\(rows.count) visible project \(rows.count == 1 ? "chat" : "chats")"
+            alignedRows = rows
         }
-        return SidebarSnapshot(rows: rows, status: status, viewport: sidebar, hostWindow: hostWindow)
+        let status: String
+        if alignedRows.isEmpty {
+            if !rows.isEmpty {
+                status = "Waiting for the sidebar to finish scrolling"
+            } else {
+                status = coveredRows ? "Project chats are out of view" : "Expand a project to show eligible chats"
+            }
+        } else {
+            status = "\(alignedRows.count) visible project \(alignedRows.count == 1 ? "chat" : "chats")"
+        }
+        return SidebarSnapshot(rows: alignedRows, status: status, viewport: sidebar, hostWindow: hostWindow)
     }
 
 }

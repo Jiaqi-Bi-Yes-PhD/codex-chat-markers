@@ -21,6 +21,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var currentPID: pid_t?
     private var lastScan = 0.0
     private var scrollingUntil = 0.0
+    private var scrollMotion = SidebarScrollMotion()
+    private var scrollRevision: Int?
     private var revision = 0
     private var scanning = false
     private var choosing = false
@@ -62,17 +64,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                            name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(foregroundChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        let sidebarScroll: (NSEvent) -> Void = { [weak self] event in
-            guard let self, self.currentPID != nil, !self.choosing, let viewport = self.sidebarViewport,
-                  let top = NSScreen.screens.first?.frame.maxY,
-                  SidebarGeometry.scrollMovesSidebar(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY,
-                      pointer: NSEvent.mouseLocation, viewport: SidebarGeometry.appKit(viewport, primaryTop: top)) else { return }
-            self.scrollingUntil = ProcessInfo.processInfo.systemUptime + 0.13
-            self.clearRows(keepingSidebar: true)
+        let sidebarEvents: NSEvent.EventTypeMask = [.scrollWheel, .leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        scrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: sidebarEvents) { [weak self] event in
+            self?.sidebarInput(event)
         }
-        scrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel, handler: sidebarScroll)
-        localScrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
-            sidebarScroll(event)
+        localScrollMonitor = NSEvent.addLocalMonitorForEvents(matching: sidebarEvents) { [weak self] event in
+            self?.sidebarInput(event)
             return event
         }
         let poll = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in self?.tick() }
@@ -237,9 +234,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tick()
     }
 
+    private func sidebarInput(_ event: NSEvent) {
+        guard requested, trusted, let pid = currentPID, !choosing, let viewport = sidebarViewport,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+        let pointer = NSEvent.mouseLocation
+        let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
+        let point = event.cgEvent?.location ?? CGPoint(x: pointer.x, y: primaryTop - pointer.y)
+        let moved: Bool
+        if event.type == .scrollWheel {
+            moved = scrollMotion.wheel(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY, point: point,
+                                       viewport: viewport, phase: event.phase, momentum: event.momentumPhase)
+        } else {
+            moved = scrollMotion.mouse(event.type, point: point, viewport: viewport)
+        }
+        guard moved else { return }
+        scrollingUntil = ProcessInfo.processInfo.systemUptime + 0.13
+        clearRows(keepingSidebar: true)
+        scrollRevision = revision
+    }
+
     private func clearRows(keepingSidebar: Bool = false) {
         revision += 1
-        if !keepingSidebar { sidebarViewport = nil }
+        if !keepingSidebar {
+            sidebarViewport = nil
+            scrollMotion = SidebarScrollMotion()
+            scrollRevision = nil
+            scrollingUntil = 0
+        }
         hostWindow = nil
         visibilityStreak = VisibilityStreak()
         rows.removeAll()
@@ -265,19 +286,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let pid = app.processIdentifier
         if currentPID != pid { clearRows(); currentPID = pid }
-        guard now >= scrollingUntil else { return }
+        guard now >= scrollingUntil, !scrollMotion.draggingScrollbar else { return }
         showBadges(pid: pid)
-        guard !scanning, now - lastScan >= 0.7 else { return }
+        let interval = scrollRevision != nil && now < scrollingUntil + 2 ? 0.18 : 0.7
+        guard !scanning, now - lastScan >= interval else { return }
         scanning = true
         lastScan = now
         let generation = revision
+        let scroll = scrollRevision
         let request = locateToken
         let keyToTrace = request == nil ? nil : locateKey
         let preferences = store.preferences
         worker.async { [weak self] in
             guard let self else { return }
             let counts = keyToTrace.map { ScanCounts(targetKey: $0) }
-            let snapshot = self.reader.scan(pid: pid, counts: counts, preferences: preferences)
+            let snapshot = self.reader.scan(pid: pid, counts: counts, preferences: preferences, afterScroll: scroll)
             DispatchQueue.main.async {
                 self.scanning = false
                 guard self.requested, !self.choosing, generation == self.revision, self.currentPID == pid,
@@ -347,7 +370,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     click = CGPoint(x: point.x, y: primaryTop - point.y)
                 }
                 guard front && self?.canPick(row, pid: pid, at: click) == true else {
-                    self?.clearRows()
+                    self?.clearRows(keepingSidebar: true)
                     return false
                 }
                 return true
@@ -368,6 +391,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func canPick(_ row: ProjectRow, pid: pid_t, at click: CGPoint? = nil) -> Bool {
         let preferences = store.preferences
-        return worker.sync { reader.scan(pid: pid, preferences: preferences).stillContains(row, at: click) }
+        let scroll = scrollRevision
+        return worker.sync {
+            reader.scan(pid: pid, preferences: preferences, afterScroll: scroll).stillContains(row, at: click)
+        }
     }
 }

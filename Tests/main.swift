@@ -151,10 +151,29 @@ check(rows.allSatisfy { $0.hoverRegion.contains($0.badge) &&
     $0.hoverRegion.contains(CGPoint(x: $0.link.maxX - 4, y: $0.link.midY)) &&
     !$0.hoverRegion.contains(CGPoint(x: $0.link.midX, y: $0.link.maxY + 8)) },
       "The whole chat row reveals its left star without spilling into adjacent rows")
-check(!SidebarGeometry.scrollMovesSidebar(dx: 0, dy: 0, pointer: CGPoint(x: 60, y: 100), viewport: sidebar) &&
-      !SidebarGeometry.scrollMovesSidebar(dx: 0, dy: 8, pointer: CGPoint(x: 400, y: 100), viewport: sidebar) &&
-      SidebarGeometry.scrollMovesSidebar(dx: 0, dy: 8, pointer: CGPoint(x: 60, y: 100), viewport: sidebar),
-      "Only a real scroll over the sidebar clears its controls")
+var sidebarMotion = SidebarScrollMotion()
+let sidebarPointer = CGPoint(x: 60, y: 100)
+let contentPointer = CGPoint(x: 400, y: 100)
+check(!sidebarMotion.wheel(dx: 0, dy: 0, point: sidebarPointer, viewport: sidebar, phase: [], momentum: []) &&
+      !sidebarMotion.wheel(dx: 0, dy: 8, point: contentPointer, viewport: sidebar, phase: [], momentum: []) &&
+      sidebarMotion.wheel(dx: 0, dy: 8, point: sidebarPointer, viewport: sidebar, phase: [], momentum: []),
+      "Only wheel motion over the sidebar clears its controls")
+check(sidebarMotion.wheel(dx: 0, dy: 5, point: sidebarPointer, viewport: sidebar, phase: .began, momentum: []) &&
+      sidebarMotion.wheel(dx: 0, dy: 4, point: contentPointer, viewport: sidebar, phase: .changed, momentum: []) &&
+      sidebarMotion.wheel(dx: 0, dy: 3, point: contentPointer, viewport: sidebar, phase: [], momentum: .began) &&
+      !sidebarMotion.wheel(dx: 0, dy: 0, point: contentPointer, viewport: sidebar, phase: [], momentum: .ended),
+      "A sidebar gesture and its momentum continue after the pointer leaves the sidebar")
+check(!sidebarMotion.wheel(dx: 0, dy: 5, point: contentPointer, viewport: sidebar, phase: .began, momentum: []) &&
+      !sidebarMotion.wheel(dx: 0, dy: 3, point: sidebarPointer, viewport: sidebar, phase: [], momentum: .began),
+      "Momentum from scrolling chat messages leaves sidebar markers visible")
+let scrollbarPointer = CGPoint(x: sidebar.maxX - 5, y: sidebar.midY)
+check(!sidebarMotion.mouse(.leftMouseDown, point: scrollbarPointer, viewport: sidebar) &&
+      sidebarMotion.mouse(.leftMouseDragged, point: contentPointer, viewport: sidebar) && sidebarMotion.draggingScrollbar &&
+      sidebarMotion.mouse(.leftMouseUp, point: contentPointer, viewport: sidebar) && !sidebarMotion.draggingScrollbar,
+      "Dragging the sidebar scrollbar suppresses markers until release even outside the track")
+check(!sidebarMotion.mouse(.leftMouseDown, point: sidebarPointer, viewport: sidebar) &&
+      !sidebarMotion.mouse(.leftMouseDragged, point: scrollbarPointer, viewport: sidebar),
+      "A drag that starts on a chat title is independent of the scrollbar")
 var scroll = node("AXScrollArea", frame: CGRect(x: 0, y: 130, width: 250, height: 70), children: [3])
 scroll.clipsChildren = true
 tree[12] = scroll
@@ -321,6 +340,19 @@ func mountedRows(_ controls: [Int: SidebarNode<Int>], project: String = "Field n
     return SidebarSnapshot(rows: found, status: "")
 }
 let editable = mountedRows([4: node("AXButton", "Notes", frame: titleRow)]).rows[0]
+var scrolledPositions = SidebarPositions()
+check(scrolledPositions.alignedRows([editable]) { _ in false }.isEmpty,
+      "A scroll cannot restore a marker from an unconfirmed row rectangle")
+check(scrolledPositions.alignedRows([editable]) { _ in true }.map(\.key) == [editable.key] &&
+      scrolledPositions.alignedRows([editable]) { _ in false }.map(\.key) == [editable.key],
+      "A confirmed marker stays visible if a later hit only reports a generic group")
+let movedAfterScroll = mountedRows([4: node("AXButton", "Notes", frame: titleRow.offsetBy(dx: 0, dy: 30))]).rows[0]
+check(scrolledPositions.alignedRows([movedAfterScroll]) { _ in false }.isEmpty &&
+      scrolledPositions.alignedRows([movedAfterScroll]) { _ in true }.first?.badge == movedAfterScroll.badge,
+      "A project row that moves requires a fresh confirmation at its new position")
+scrolledPositions = SidebarPositions()
+check(scrolledPositions.alignedRows([movedAfterScroll]) { _ in false }.isEmpty,
+      "A subsequent scroll expires confirmations from the previous gesture")
 var stableFrames = 0
 var overlapQueries = 0
 for index in 0..<32 {
