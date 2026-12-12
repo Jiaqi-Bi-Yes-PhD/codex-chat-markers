@@ -1,14 +1,16 @@
 import AppKit
 
 struct DesktopWindow {
+    // Reserve a distinct level for this app's transparent marker column so
+    // its settings, preview and color panels still count as obstructions.
+    static let markerLevel = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
     let id: Int
     let pid: pid_t
     let layer: Int
     let frame: CGRect
 
     func isStarButton(ownedBy owners: Set<pid_t>) -> Bool {
-        owners.contains(pid) && layer == NSWindow.Level.floating.rawValue &&
-            (7...(MarkerSize.large.points + 1)).contains(frame.width) && abs(frame.height - frame.width) <= 1
+        owners.contains(pid) && layer == Self.markerLevel.rawValue
     }
 }
 

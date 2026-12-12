@@ -68,10 +68,110 @@ enum SidebarGeometry {
     }
 }
 
+// Estimate only the part of a steady gesture that is still in flight.
+// The estimate affects presentation, never the stored position or hit test.
+struct TrackpadTiming {
+    private var previousTime: Double?
+    private var previousDelta: CGFloat = 0
+
+    mutating func lead(delta: CGFloat, timestamp: Double, now: Double, refreshRate: Int) -> CGFloat {
+        defer {
+            previousTime = timestamp
+            previousDelta = delta
+        }
+        guard let previousTime, previousDelta * delta > 0 else { return 0 }
+        let elapsed = timestamp - previousTime
+        let age = now - timestamp
+        guard (0.002...0.035).contains(elapsed), (0...0.035).contains(age) else { return 0 }
+        let frame = 1.0 / Double(max(60, refreshRate))
+        let horizon = min(frame * 0.5, age + frame * 0.25)
+        let travel = min(abs(previousDelta), abs(delta)) * min(1, horizon / elapsed)
+        return min(5, travel) * (delta > 0 ? 1 : -1)
+    }
+}
+
+// Trackpad deltas are in screen points. Keep fractions across events and
+// round only when placing the panel. Older AX reads can arrive mid-gesture.
+struct MarkerMotion {
+    enum Sample: Equatable {
+        case measured(CGRect)
+        case unavailable
+        case hidden
+    }
+
+    private(set) var frame: CGRect
+    private(set) var visible = true
+    private var lastInput = -Double.infinity
+    private var lastMeasuredY: CGFloat?
+    private var missingSince: Double?
+    private var unchangedSince = 0.0
+    private var blockedDirection: CGFloat = 0
+
+    init(frame: CGRect) { self.frame = frame }
+
+    func presentationFrame(lead: CGFloat, in viewport: CGRect) -> CGRect {
+        guard blockedDirection == 0, viewport.contains(frame) else { return frame }
+        let advanced = frame.offsetBy(dx: 0, dy: lead)
+        return viewport.contains(advanced) ? advanced : frame
+    }
+
+    mutating func advance(by points: CGFloat, now: Double) {
+        guard points != 0 else { return }
+        lastInput = now
+        if blockedDirection * points > 0 { return }
+        if blockedDirection != 0 { unchangedSince = now }
+        blockedDirection = 0
+        frame.origin.y += points
+    }
+
+    mutating func receive(_ sample: Sample, sampledAt time: Double) {
+        switch sample {
+        case .hidden:
+            visible = false
+            missingSince = nil
+        case .unavailable:
+            // AX can lose a control briefly while the renderer remounts it.
+            // Continue following precise input only through a short gap.
+            let since = missingSince ?? time
+            missingSince = since
+            if time - since >= 0.10 || time - lastInput >= 0.09 { visible = false }
+        case .measured(let measured):
+            visible = true
+            missingSince = nil
+            reconcile(measured, sampledAt: time)
+        }
+    }
+
+    private mutating func reconcile(_ measured: CGRect, sampledAt time: Double) {
+        guard time >= lastInput else { return }
+        if measured.minY != lastMeasuredY {
+            lastMeasuredY = measured.minY
+            unchangedSince = time
+            blockedDirection = 0
+        }
+        if time - lastInput >= 0.035 {
+            frame = measured
+            blockedDirection = 0
+        } else if time - unchangedSince >= 0.08 {
+            // Momentum can continue against the top or bottom of the list.
+            if abs(frame.minY - measured.minY) > 1 { blockedDirection = frame.minY - measured.minY }
+            frame = measured
+        }
+    }
+}
+
 struct SidebarScrollMotion {
     private var wheelStartedInSidebar: Bool?
     private var scrollbarPressed = false
     private(set) var draggingScrollbar = false
+
+    mutating func reconcileDrag(leftButtonDown: Bool) {
+        // A mouse-up outside the host can miss both event monitors.
+        if !leftButtonDown {
+            scrollbarPressed = false
+            draggingScrollbar = false
+        }
+    }
 
     mutating func wheel(dx: CGFloat, dy: CGFloat, point: CGPoint, viewport: CGRect,
                         phase: NSEvent.Phase, momentum: NSEvent.Phase) -> Bool {

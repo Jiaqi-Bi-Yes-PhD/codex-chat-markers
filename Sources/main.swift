@@ -40,6 +40,22 @@ if CommandLine.arguments.contains("--check-sidebar") {
         report["visibleProjectChats"] = snapshot.rows.count
         let refreshed = reader.scan(pid: front.processIdentifier, preferences: preferences)
         report["validatedTargets"] = snapshot.rows.filter(refreshed.stillContains).count
+        if CommandLine.arguments.contains("--after-scroll"), let tracking = refreshed.tracking {
+            // Exercise the same tracking and recovery paths on the visible
+            // controls without injecting input or changing the sidebar.
+            let pid = front.processIdentifier
+            let positions = tracking.movingBadges(for: refreshed.rows)
+            report["trackedRows"] = refreshed.rows.filter { positions[$0.key] == .measured($0.badge) }.count
+            let initial = reader.scan(pid: pid, preferences: preferences, afterScroll: 1)
+            report["firstScrollScan"] = initial.rows.count
+            RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+            let settled = reader.scan(pid: pid, preferences: preferences, afterScroll: 1)
+            let stable = refreshed.rows.filter { snapshot.stillContains($0) }
+            report["restoredTargets"] = stable.filter(settled.stillContains).count
+            report["restoredMarkedChats"] = stable.filter {
+                preferences.markers[$0.key] != nil && settled.stillContains($0)
+            }.count
+        }
         if let row = snapshot.rows.first {
             let suite = "org.codexprojectstars.check." + UUID().uuidString
             if let prefs = UserDefaults(suiteName: suite) {

@@ -174,6 +174,65 @@ check(!sidebarMotion.mouse(.leftMouseDown, point: scrollbarPointer, viewport: si
 check(!sidebarMotion.mouse(.leftMouseDown, point: sidebarPointer, viewport: sidebar) &&
       !sidebarMotion.mouse(.leftMouseDragged, point: scrollbarPointer, viewport: sidebar),
       "A drag that starts on a chat title is independent of the scrollbar")
+_ = sidebarMotion.mouse(.leftMouseDown, point: scrollbarPointer, viewport: sidebar)
+_ = sidebarMotion.mouse(.leftMouseDragged, point: sidebarPointer, viewport: sidebar)
+sidebarMotion.reconcileDrag(leftButtonDown: true)
+check(sidebarMotion.draggingScrollbar, "A held scrollbar keeps tracking the gesture")
+sidebarMotion.reconcileDrag(leftButtonDown: false)
+check(!sidebarMotion.draggingScrollbar, "A missing mouse-up cannot leave markers suspended")
+let originalMarker = CGRect(x: 14, y: 322, width: 16, height: 16)
+var cadence = TrackpadTiming()
+check(cadence.lead(delta: -8, timestamp: 1, now: 1.002, refreshRate: 120) == 0,
+      "The first trackpad event uses its exact displacement")
+let lead = cadence.lead(delta: -8, timestamp: 1.01, now: 1.012, refreshRate: 120)
+check(lead < 0 && lead >= -4, "A steady gesture gets at most half a frame of movement at 120 Hz")
+check(cadence.lead(delta: 6, timestamp: 1.02, now: 1.021, refreshRate: 120) == 0,
+      "A direction reversal cancels the previous velocity immediately")
+check(cadence.lead(delta: 400, timestamp: 1.03, now: 1.031, refreshRate: 60) <= 5 &&
+      cadence.lead(delta: 400, timestamp: 1.04, now: 1.044, refreshRate: 60) == 5,
+      "Fast trackpad input cannot move the presentation more than five points ahead")
+check(cadence.lead(delta: 4, timestamp: 1.18, now: 1.181, refreshRate: 60) == 0 &&
+      cadence.lead(delta: 4, timestamp: 1.19, now: 1.28, refreshRate: 60) == 0,
+      "A pause or an old event discards the estimate")
+let motionBounds = CGRect(x: 0, y: 320, width: 250, height: 80)
+let sampleMovement = MarkerMotion(frame: originalMarker)
+check(sampleMovement.presentationFrame(lead: -5, in: motionBounds) == originalMarker &&
+      sampleMovement.presentationFrame(lead: 3, in: motionBounds) == originalMarker.offsetBy(dx: 0, dy: 3) &&
+      sampleMovement.frame == originalMarker,
+      "Visual compensation cannot hide a row at the edge or change its recorded position")
+var motion = MarkerMotion(frame: originalMarker)
+motion.advance(by: -7.25, now: 1)
+check(motion.frame == originalMarker.offsetBy(dx: 0, dy: -7.25),
+      "The first precise trackpad event moves the marker without an accessibility read")
+motion.advance(by: -2.75, now: 1.01)
+motion.receive(.measured(originalMarker), sampledAt: 1.005)
+check(motion.frame.minY == 312, "Late position reads cannot rewind newer trackpad movement")
+motion.receive(.measured(originalMarker.offsetBy(dx: 0, dy: -9)), sampledAt: 1.02)
+check(motion.frame.minY == 312, "A lagging accessibility update leaves precise movement uninterrupted")
+motion.receive(.measured(originalMarker.offsetBy(dx: 0, dy: -9)), sampledAt: 1.06)
+check(motion.frame.minY == 313, "A settled marker snaps to the measured row after momentum")
+for i in 0..<12 {
+    motion.advance(by: -2, now: 1.07 + Double(i) * 0.01)
+    motion.receive(.measured(originalMarker.offsetBy(dx: 0, dy: -9)), sampledAt: 1.071 + Double(i) * 0.01)
+}
+check(motion.frame.minY == 313, "Momentum against a stationary list edge cannot keep pushing markers")
+motion.advance(by: 4, now: 1.2)
+check(motion.frame.minY == 317, "Reversing direction at a scroll limit takes effect immediately")
+var wheelMotion = MarkerMotion(frame: originalMarker)
+wheelMotion.receive(.measured(originalMarker.offsetBy(dx: 0, dy: 34)), sampledAt: 1)
+check(wheelMotion.frame.minY == 356, "Coarse wheels and scrollbar drags follow the measured row")
+var transient = MarkerMotion(frame: originalMarker)
+transient.advance(by: 0.5, now: 2)
+transient.receive(.unavailable, sampledAt: 2.01)
+transient.advance(by: 0.5, now: 2.02)
+check(transient.visible && transient.frame.minY == 323, "A single missing control does not interrupt precise scrolling")
+transient.receive(.unavailable, sampledAt: 2.13)
+check(!transient.visible, "An unverified marker cannot linger after input stops")
+transient.receive(.measured(originalMarker), sampledAt: 2.14)
+check(transient.visible && transient.frame == originalMarker, "A recovered control reuses the same marker")
+transient.advance(by: -5, now: 2.15)
+transient.receive(.hidden, sampledAt: 2.16)
+check(!transient.visible, "Explicit clipping or an identity conflict hides a marker immediately")
 var scroll = node("AXScrollArea", frame: CGRect(x: 0, y: 130, width: 250, height: 70), children: [3])
 scroll.clipsChildren = true
 tree[12] = scroll
@@ -185,6 +244,25 @@ fadedScroll.clipsChildren = ProjectRows.clipsChildren(role: "AXGroup", classes: 
 tree[12] = fadedScroll
 let fadedRows = ProjectRows.collect(from: 12, in: sidebar, read: { id, _ in tree[id] }, visible: { _, _ in true })
 check(fadedRows.map(\.key) == [keyB], "The new sidebar's fade viewport clips offscreen markers when exposed as a group")
+let bufferedTree = [
+    0: node("AXGroup", frame: sidebar, children: [1, 2]),
+    1: node("AXList", "Chats in Field notes", frame: CGRect(x: 0, y: 290, width: 250, height: 80), children: [3, 4]),
+    2: node("AXList", "Pinned", children: [5]),
+    3: node("AXLink", "Saved", frame: rowRect(300), url: base + uuidA),
+    4: node("AXLink", "Plain", frame: rowRect(334), url: base + uuidB),
+    5: node("AXLink", "Pinned", frame: rowRect(66), url: base + uuidA)
+]
+var bufferedMarks = MarkerPreferences()
+bufferedMarks.markers[keyA] = MarkerOverrides(color: .blue)
+var nearby: [ProjectRow] = []
+let onScreen = ProjectRows.collect(from: 0, in: sidebar, preferences: bufferedMarks, nearby: { nearby.append($0) },
+                                   read: { id, _ in bufferedTree[id] }, visible: { _, _ in true })
+check(onScreen.isEmpty && nearby.map(\.key) == [keyA] && nearby[0].scrollViewport == sidebar,
+      "Only the marked project chat just beyond the viewport is prepared and it stays outside click targets")
+var entering = MarkerMotion(frame: nearby[0].badge)
+entering.advance(by: -48, now: 1)
+check(sidebar.contains(entering.frame) && entering.frame.midY == rowRect(252).midY,
+      "An incoming marker can join its chat on the same scroll event before the next scan")
 
 var collapsedMount = node("AXList", "Chats in Field notes", frame: CGRect(x: 0, y: 98, width: 250, height: 4), children: [4, 5])
 collapsedMount.expanded = false
@@ -304,7 +382,7 @@ check(SidebarGeometry.badge(for: shortIndent, in: sidebar, clip: shallowClip) ==
 check(SidebarGeometry.badge(for: actionRow.offsetBy(dx: 30, dy: 22), in: sidebar)!.minY > slot.maxY &&
       !slot.contains(CGPoint(x: actionRow.minX + 1, y: actionRow.midY)),
       "Neighboring row and title clicks stay outside the star")
-let badgeWindow = DesktopWindow(id: 101, pid: 11, layer: NSWindow.Level.floating.rawValue, frame: slot)
+let badgeWindow = DesktopWindow(id: 101, pid: 11, layer: DesktopWindow.markerLevel.rawValue, frame: sidebar)
 let exposed = WindowStack(windows: [badgeWindow, desktop])
 let center = CGPoint(x: slot.midX, y: slot.midY)
 let repositioned = DesktopWindow(id: desktop.id, pid: desktop.pid, layer: desktop.layer,
@@ -318,7 +396,7 @@ check(exposed.hostWindow(pid: 10, bounds: desktop.frame.offsetBy(dx: 0.5, dy: -0
 check(exposed.exposes(desktop.id, at: center, badgeOwners: [11]) &&
       !exposed.exposes(desktop.id, at: center, badgeOwners: []) &&
       !exposed.exposes(desktop.id, at: CGPoint(x: -1, y: 0), badgeOwners: [11]),
-      "Only the companion's small floating badge is transparent to the host visibility check")
+      "Only the companion's marker column is transparent to the host visibility check")
 for (pid, label) in [(pid_t(10), "Another window from Codex"), (pid_t(11), "The companion sample"), (pid_t(12), "Another app")] {
     let covering = DesktopWindow(id: 102, pid: pid, layer: 0, frame: sidebar)
     let stack = WindowStack(windows: [badgeWindow, covering, desktop])
@@ -341,18 +419,43 @@ func mountedRows(_ controls: [Int: SidebarNode<Int>], project: String = "Field n
 }
 let editable = mountedRows([4: node("AXButton", "Notes", frame: titleRow)]).rows[0]
 var scrolledPositions = SidebarPositions()
-check(scrolledPositions.alignedRows([editable]) { _ in false }.isEmpty,
+check(scrolledPositions.alignedRows([editable]) { _ in .unknown }.isEmpty,
       "A scroll cannot restore a marker from an unconfirmed row rectangle")
-check(scrolledPositions.alignedRows([editable]) { _ in true }.map(\.key) == [editable.key] &&
-      scrolledPositions.alignedRows([editable]) { _ in false }.map(\.key) == [editable.key],
+check(scrolledPositions.alignedRows([editable]) { _ in .unknown }.map(\.key) == [editable.key],
+      "Two stable reads restore a visible marker even when every point reports the whole window")
+check(scrolledPositions.alignedRows([editable]) { _ in .match }.map(\.key) == [editable.key] &&
+      scrolledPositions.alignedRows([editable]) { _ in .unknown }.map(\.key) == [editable.key],
       "A confirmed marker stays visible if a later hit only reports a generic group")
 let movedAfterScroll = mountedRows([4: node("AXButton", "Notes", frame: titleRow.offsetBy(dx: 0, dy: 30))]).rows[0]
-check(scrolledPositions.alignedRows([movedAfterScroll]) { _ in false }.isEmpty &&
-      scrolledPositions.alignedRows([movedAfterScroll]) { _ in true }.first?.badge == movedAfterScroll.badge,
+check(scrolledPositions.alignedRows([movedAfterScroll]) { _ in .unknown }.isEmpty &&
+      scrolledPositions.alignedRows([movedAfterScroll]) { _ in .match }.first?.badge == movedAfterScroll.badge,
       "A project row that moves requires a fresh confirmation at its new position")
+check(scrolledPositions.alignedRows([movedAfterScroll]) { _ in .conflict }.isEmpty &&
+      scrolledPositions.alignedRows([movedAfterScroll]) { _ in .conflict }.isEmpty &&
+      scrolledPositions.alignedRows([movedAfterScroll]) { _ in .unknown }.isEmpty,
+      "Repeated coordinates cannot override evidence of a different chat under the marker")
+_ = scrolledPositions.alignedRows([]) { _ in .match }
+check(scrolledPositions.alignedRows([movedAfterScroll]) { _ in .unknown }.isEmpty,
+      "Scrolling out of view and back requires a new position check")
 scrolledPositions = SidebarPositions()
-check(scrolledPositions.alignedRows([movedAfterScroll]) { _ in false }.isEmpty,
+check(scrolledPositions.alignedRows([movedAfterScroll]) { _ in .unknown }.isEmpty,
       "A subsequent scroll expires confirmations from the previous gesture")
+let batch = mountedRows(Dictionary(uniqueKeysWithValues: (0..<5).map { index in
+    let url = base + String(format: "00000000-0000-4000-8000-%012d", 10 + index)
+    return (index + 4, node("AXLink", "Scroll test", frame: rowRect(62 + 34 * CGFloat(index)), url: url))
+})).rows
+let initialBatch = scrolledPositions.alignedRows(batch) { $0.key == batch.first?.key ? .match : .unknown }
+let settledBatch = scrolledPositions.alignedRows(batch) { _ in .unknown }
+check(batch.count == 5 && initialBatch.count == 1 && settledBatch.map(\.key) == batch.map(\.key),
+      "Every row returns when macOS can directly identify only one chat after scrolling")
+let scrollingRow = mountedRows([4: node("AXButton", "Notes", frame: titleRow)], listFrame: titleRow).rows[0]
+let shiftedControl = node("AXButton", "Notes", frame: titleRow.offsetBy(dx: 0, dy: 30))
+check(scrollingRow.movingBadge(for: shiftedControl, catalog: catalog) == movedAfterScroll.badge,
+      "A marked control follows its measured movement beyond the old project list bounds")
+let offscreenControl = node("AXButton", "Notes", frame: titleRow.offsetBy(dx: 0, dy: 200))
+check(scrollingRow.movingBadge(for: offscreenControl, catalog: catalog) == nil &&
+      scrollingRow.movingBadge(for: node("AXLink", "Notes", frame: titleRow, url: base + uuidB), catalog: catalog) == nil,
+      "A recycled or offscreen chat control loses the previous marker during motion")
 var stableFrames = 0
 var overlapQueries = 0
 for index in 0..<32 {
@@ -426,17 +529,26 @@ check(SidebarGeometry.appKit(CGRect(x: -600, y: -240, width: 18, height: 18), pr
 _ = NSApplication.shared
 NSApp.setActivationPolicy(.accessory)
 let badgePanel = BadgePanel()
+let fixtureStar = badgePanel.makeButton()
 let hostWindow = NSWindow(contentRect: CGRect(x: 80, y: 100, width: 120, height: 76),
                           styleMask: [.borderless], backing: .buffered, defer: false)
 hostWindow.isReleasedWhenClosed = false
 hostWindow.orderFrontRegardless()
-badgePanel.setFrame(CGRect(origin: CGPoint(x: 90, y: 124), size: slot.size), display: true)
-badgePanel.star.titleHovered = true
+let primaryTop = NSScreen.screens.first!.frame.maxY
+let fixtureViewport = SidebarGeometry.appKit(hostWindow.frame, primaryTop: primaryTop)
+func placeFixtureStar(size: CGSize) {
+    let slotFrame = CGRect(origin: CGPoint(x: 90, y: 124), size: size)
+    let region = SidebarGeometry.appKit(slotFrame, primaryTop: primaryTop)
+    badgePanel.prepare(for: [region], in: fixtureViewport, primaryTop: primaryTop)
+    badgePanel.place(fixtureStar, at: region)
+}
+placeFixtureStar(size: slot.size)
+fixtureStar.titleHovered = true
 badgePanel.orderFrontRegardless()
 RunLoop.current.run(until: Date().addingTimeInterval(0.16))
-let quartz = SidebarGeometry.appKit(badgePanel.frame, primaryTop: NSScreen.screens.first!.frame.maxY)
-let visibility = badgePanel.visibilityReport(above: ProcessInfo.processInfo.processIdentifier, expected: quartz)
-check(badgePanel.star.frame.size == CGSize(width: 12, height: 12) &&
+let quartz = badgePanel.screenFrame(of: fixtureStar, primaryTop: primaryTop)
+let visibility = badgePanel.visibilityReport(for: fixtureStar, above: ProcessInfo.processInfo.processIdentifier, expected: quartz)
+check(fixtureStar.frame.size == CGSize(width: 12, height: 12) &&
       badgePanel.backgroundColor.alphaComponent == 0 && !badgePanel.hasShadow,
       "The icon is 12 points across on a clear, shadowless panel")
 check(visibility["painted"] as? Bool == true, "The genuine overlay paints a visible empty star")
@@ -445,7 +557,7 @@ check(visibility["aboveCodex"] as? Bool == true && visibility["panelOnScreen"] a
 for appearance in [NSAppearance.Name.aqua, .darkAqua] {
     badgePanel.appearance = NSAppearance(named: appearance)
     for color: StarColor? in [nil, .blue] {
-        let star = badgePanel.star
+        let star = fixtureStar
         star.color = color
         badgePanel.displayIfNeeded()
         let bitmap = star.bitmapImageRepForCachingDisplay(in: star.bounds)!
@@ -459,7 +571,7 @@ for appearance in [NSAppearance.Name.aqua, .darkAqua] {
     }
 }
 badgePanel.appearance = nil
-badgePanel.star.color = nil
+fixtureStar.color = nil
 badgePanel.displayIfNeeded()
 let liveStack = WindowStack.current()
 let testPID = ProcessInfo.processInfo.processIdentifier
@@ -479,28 +591,87 @@ check(fixtureExposed == !obstructed, "Any other window above the test fixture bl
 if CommandLine.arguments.contains("--require-exposed-fixture") {
     check(fixtureExposed, "The test star is exposed on the current desktop")
     let titleSample = CGPoint(x: quartz.maxX + 5, y: quartz.midY)
-    let routing = badgePanel.pickerHitReport(above: testPID, titlePoint: titleSample)
+    let routing = badgePanel.pickerHitReport(for: fixtureStar, above: testPID, titlePoint: titleSample)
     check(routing["clickablePoints"] as? Int == 6 && routing["outsidePointsToCodex"] as? Int == 11 &&
           routing["shapeRoutingValid"] as? Bool == true,
           "macOS routes the center and arms to the star and all eleven surrounding points and the title to the host (\(routing))")
-    badgePanel.star.titleHovered = false
+    fixtureStar.titleHovered = false
     badgePanel.displayIfNeeded()
-    let idleRouting = badgePanel.pickerHitReport(above: testPID, titlePoint: titleSample)
+    let idleRouting = badgePanel.pickerHitReport(for: fixtureStar, above: testPID, titlePoint: titleSample)
     check(idleRouting["shapeRoutingValid"] as? Bool == true,
           "Only the star shape accepts a first click before hover draws the outline")
+    let startingID = badgePanel.windowNumber
+    var travel = MarkerMotion(frame: quartz)
+    var lostFrames = 0
+    fixtureStar.color = .blue
+    for i in 0..<48 {
+        let time = Double(i) / 120
+        travel.advance(by: i < 24 ? -0.5 : 0.5, now: time)
+        if i == 8 { travel.receive(.unavailable, sampledAt: time) }
+        if i == 13 { travel.receive(.measured(travel.frame), sampledAt: time) }
+        badgePanel.scroll(to: travel.frame.minY - quartz.minY)
+        badgePanel.track(fixtureStar, movement: travel, in: hostQuartz)
+        if !badgePanel.isVisible || fixtureStar.isHidden || badgePanel.windowNumber != startingID { lostFrames += 1 }
+    }
+    RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+    check(lostFrames == 0 && badgePanel.screenFrame(of: fixtureStar, primaryTop: primaryTop) == quartz,
+          "A moving native marker stays mounted through a missed read and a direction reversal")
+    let afterMotion = badgePanel.pickerHitReport(for: fixtureStar, above: testPID, titlePoint: titleSample)
+    check(afterMotion["shapeRoutingValid"] as? Bool == true,
+          "The star keeps its click silhouette after scrolling, including all eleven outside points")
+    let secondStar = badgePanel.makeButton()
+    secondStar.color = .blue
+    secondStar.shape = .heart
+    let secondBadge = quartz.offsetBy(dx: 0, dy: -28)
+    badgePanel.place(secondStar, at: secondBadge)
+    let fixedColumn = badgePanel.frame
+    let originalPositions = [fixtureStar.frame, secondStar.frame]
+    for step in [7, -4, 3, -1, 0] {
+        let shift = CGFloat(step)
+        badgePanel.scroll(to: shift)
+        let expectedStar = quartz.offsetBy(dx: 0, dy: shift)
+        let expectedHeart = secondBadge.offsetBy(dx: 0, dy: shift)
+        badgePanel.track(fixtureStar, movement: MarkerMotion(frame: expectedStar), in: hostQuartz)
+        badgePanel.track(secondStar, movement: MarkerMotion(frame: expectedHeart), in: hostQuartz)
+        badgePanel.presentScroll()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+        check(badgePanel.frame == fixedColumn && [fixtureStar.frame, secondStar.frame] == originalPositions &&
+              badgePanel.screenFrame(of: fixtureStar, primaryTop: primaryTop) == expectedStar &&
+              badgePanel.screenFrame(of: secondStar, primaryTop: primaryTop) == expectedHeart,
+              "A single offset moves a star and heart together without moving either local frame (\(step) pt)")
+        let starHit = badgePanel.pickerHitReport(for: fixtureStar, above: testPID, titlePoint: titleSample)
+        let heartHit = badgePanel.pickerHitReport(for: secondStar, above: testPID, titlePoint: titleSample)
+        let gap = CGPoint(x: expectedStar.midX, y: primaryTop - (expectedStar.minY + expectedHeart.maxY) / 2)
+        check(starHit["shapeRoutingValid"] as? Bool == true && heartHit["shapeRoutingValid"] as? Bool == true &&
+              NSWindow.windowNumber(at: gap, belowWindowWithWindowNumber: 0) == hostWindow.windowNumber,
+              "Both silhouettes and the transparent space between rows route correctly (\(step) pt)")
+    }
+    badgePanel.track(secondStar, movement: MarkerMotion(frame: secondBadge.offsetBy(dx: 0, dy: -100)), in: hostQuartz)
+    check(secondStar.isHidden && !fixtureStar.isHidden && badgePanel.isVisible, "Clipping one row leaves the other marker visible")
+    let outsideFrame = secondBadge.offsetBy(dx: 0, dy: -30)
+    badgePanel.place(secondStar, at: outsideFrame, hidden: true)
+    var returning = MarkerMotion(frame: outsideFrame)
+    returning.advance(by: 30, now: 1)
+    badgePanel.scroll(to: 30)
+    badgePanel.track(secondStar, movement: returning, in: hostQuartz)
+    check(!secondStar.isHidden && badgePanel.screenFrame(of: secondStar, primaryTop: primaryTop) == secondBadge,
+          "A prepared marker becomes visible when its row enters the scroll area")
+    badgePanel.scroll(to: 0)
+    secondStar.removeFromSuperview()
+    fixtureStar.color = nil
 }
 var mountedAtClick = mountedRows([4: otherRow])
 var offeredColors: [String] = []
 var trackingStates: [Bool] = []
-badgePanel.star.mayOpen = { mountedAtClick.stillContains(editable) }
-badgePanel.star.menuStateChanged = { trackingStates.append($0) }
+fixtureStar.mayOpen = { mountedAtClick.stillContains(editable) }
+fixtureStar.menuStateChanged = { trackingStates.append($0) }
 let menuObserver = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
     guard let menu = note.object as? NSMenu, menu.title == "Chat marker" else { return }
     offeredColors = menu.items.compactMap { $0.representedObject as? String }
     let dismiss = Timer(timeInterval: 0.06, repeats: false) { _ in menu.cancelTrackingWithoutAnimation() }
     RunLoop.main.add(dismiss, forMode: .eventTracking)
 }
-badgePanel.star.performClick(nil)
+fixtureStar.performClick(nil)
 check(trackingStates.isEmpty && offeredColors.isEmpty, "Clicking a star whose row has been replaced cannot open a picker")
 mountedAtClick = mountedRows([6: sameRow])
 let menuTimeout = Timer(timeInterval: 4, repeats: false) { _ in
@@ -508,25 +679,25 @@ let menuTimeout = Timer(timeInterval: 4, repeats: false) { _ in
     exit(1)
 }
 RunLoop.main.add(menuTimeout, forMode: .eventTracking)
-badgePanel.star.performClick(nil)
+fixtureStar.performClick(nil)
 check(trackingStates == [true, false] && offeredColors == StarColor.allCases.map(\.rawValue),
       "Clicking the live badge after its row remounts opens the six-color native menu")
-badgePanel.star.titleHovered = false
+fixtureStar.titleHovered = false
 func pressFixture(_ point: CGPoint) {
-    let location = badgePanel.star.convert(point, to: nil)
+    let location = fixtureStar.convert(point, to: nil)
     let down = NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: [],
                                   timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: badgePanel.windowNumber,
                                   context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
     badgePanel.sendEvent(down)
 }
-for point in badgePanel.samplePoints.inside {
+for point in badgePanel.samplePoints(for: fixtureStar).inside {
     let count = trackingStates.count
     pressFixture(point)
     check(trackingStates.count == count + 2 && offeredColors == StarColor.allCases.map(\.rawValue),
           "Clicking the star at (\(Int(point.x)), \(Int(point.y))) opens all six colors")
 }
 let beforeOutside = trackingStates.count
-for point in badgePanel.samplePoints.outside { pressFixture(point) }
+for point in badgePanel.samplePoints(for: fixtureStar).outside { pressFixture(point) }
 check(trackingStates.count == beforeOutside, "No click in a transparent corner, notch or margin opens the menu")
 
 let editorSuite = "org.codexprojectstars.editor-test." + UUID().uuidString
@@ -598,17 +769,17 @@ for shape in MarkerShape.allCases {
         }
         check(shape.probes.inside.allSatisfy(accepts) && !shape.probes.outside.contains(where: accepts),
               "Click validation follows the \(shape.name) silhouette at \(size.name)")
-        badgePanel.star.shape = row.style.shape
-        badgePanel.star.titleHovered = true
-        badgePanel.setFrame(CGRect(origin: CGPoint(x: 90, y: 124), size: row.badge.size), display: true)
-        badgePanel.star.mayOpen = { true }
+        fixtureStar.shape = row.style.shape
+        fixtureStar.titleHovered = true
+        placeFixtureStar(size: row.badge.size)
+        fixtureStar.mayOpen = { true }
         for color: StarColor? in [nil, .violet] {
-            badgePanel.star.color = color
+            fixtureStar.color = color
             badgePanel.displayIfNeeded()
             if CommandLine.arguments.contains("--require-exposed-fixture") {
                 RunLoop.current.run(until: Date().addingTimeInterval(0.04))
-                let q = SidebarGeometry.appKit(badgePanel.frame, primaryTop: NSScreen.screens.first!.frame.maxY)
-                let routing = badgePanel.pickerHitReport(above: testPID, titlePoint: CGPoint(x: q.maxX + 8, y: q.midY))
+                let q = badgePanel.screenFrame(of: fixtureStar, primaryTop: primaryTop)
+                let routing = badgePanel.pickerHitReport(for: fixtureStar, above: testPID, titlePoint: CGPoint(x: q.maxX + 8, y: q.midY))
                 check(routing["shapeRoutingValid"] as? Bool == true,
                       "Native routing for \(color == nil ? "outlined" : "filled") \(shape.name) at \(size.name) (\(routing))")
             }
@@ -616,8 +787,8 @@ for shape in MarkerShape.allCases {
         if size == .regular {
             menuTimeout.fireDate = Date().addingTimeInterval(4)
             let before = trackingStates.count
-            pressFixture(badgePanel.samplePoints.inside[0])
-            for point in badgePanel.samplePoints.outside { pressFixture(point) }
+            pressFixture(badgePanel.samplePoints(for: fixtureStar).inside[0])
+            for point in badgePanel.samplePoints(for: fixtureStar).outside { pressFixture(point) }
             check(trackingStates.count == before + 2, "Only a press on \(shape.name) opens the real menu")
         }
     }

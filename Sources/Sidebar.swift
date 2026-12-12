@@ -5,6 +5,7 @@ struct ProjectRow {
     let key: String
     let link: CGRect
     let hoverRegion: CGRect
+    let scrollViewport: CGRect
     let badge: CGRect
     let hitPoint: CGPoint
     let listName: String
@@ -22,25 +23,41 @@ struct ProjectRow {
         stack.exposes(host.id, throughout: badge, badgeOwners: badgeOwners) &&
             stack.exposes(host.id, at: hitPoint, badgeOwners: badgeOwners)
     }
+
+    // Project lists move with their children. The enclosing scroll viewport
+    // stays fixed, so a row may travel beyond its list's previous bounds.
+    func movingBadge<Element>(for node: SidebarNode<Element>, catalog: ChatCatalog, includeNearby: Bool = false) -> CGRect? {
+        guard let frame = node.frame, abs(frame.minX - link.minX) <= 1, abs(frame.height - link.height) <= 1,
+              node.chatKey(in: listName, catalog: catalog) == key else { return nil }
+        var moved = badge
+        moved.origin.y = (frame.midY - badge.height / 2).rounded()
+        return includeNearby || scrollViewport.contains(moved) ? moved : nil
+    }
 }
 
 struct SidebarPositions {
+    enum Hit { case match, conflict, unknown }
+
     private struct Location: Equatable {
         let project: String
         let badge: CGRect
     }
 
-    private var confirmed: [String: Location] = [:]
+    private var previous: [String: Location] = [:]
 
-    mutating func alignedRows(_ rows: [ProjectRow], check: (ProjectRow) -> Bool) -> [ProjectRow] {
-        var visible: [String: Location] = [:]
+    // A window-sized AXGroup tells us nothing about the chat under a point.
+    // In that case require two consecutive, separately scanned positions.
+    // A conflicting chat or a missing row always discards the old reading.
+    mutating func alignedRows(_ rows: [ProjectRow], check: (ProjectRow) -> Hit) -> [ProjectRow] {
+        var observed: [String: Location] = [:]
         let aligned = rows.filter { row in
+            let hit = check(row)
+            guard hit != .conflict else { return false }
             let location = Location(project: row.listName, badge: row.badge)
-            guard confirmed[row.key] == location || check(row) else { return false }
-            visible[row.key] = location
-            return true
+            observed[row.key] = location
+            return hit == .match || previous[row.key] == location
         }
-        confirmed = visible
+        previous = observed
         return aligned
     }
 }
@@ -86,6 +103,14 @@ struct SidebarNode<Element> {
     var control: AXUIElement?
     var clipsChildren = false
     var expanded: Bool?
+
+    var labels: [String] { ([label] + aliases).filter { !$0.isEmpty } }
+    var identity: String? { directKey ?? url.flatMap(ChatIdentity.key(for:)) }
+
+    func chatKey(in list: String, catalog: ChatCatalog) -> String? {
+        guard role == "AXLink" || role == "AXButton" else { return nil }
+        return identity ?? catalog.match(project: String(list.dropFirst("Chats in ".count)), labels: labels)
+    }
 }
 
 final class ScanCounts {
@@ -113,6 +138,7 @@ enum ProjectRows {
     static func collect<Element>(
         from root: Element, in sidebar: CGRect, counts: ScanCounts? = nil, catalog: ChatCatalog = ChatCatalog(),
         preferences: MarkerPreferences = MarkerPreferences(),
+        nearby: ((ProjectRow) -> Void)? = nil,
         read: (Element, Bool) -> SidebarNode<Element>?,
         diagnoseHit: ((Element, ProjectRow) -> [String: Any])? = nil,
         resolveOverlap: ((ProjectRow) -> Bool)? = nil,
@@ -120,7 +146,9 @@ enum ProjectRows {
     ) -> [ProjectRow] {
         var rows: [ProjectRow] = []
         var seen = Set<String>()
-        var pending: [(element: Element, list: String?, clip: CGRect)] = [(root, nil, sidebar)]
+        let prepareNearby = nearby != nil && !preferences.markers.isEmpty
+        let lookupArea = prepareNearby ? sidebar.insetBy(dx: 0, dy: -sidebar.height) : sidebar
+        var pending: [(element: Element, list: String?, clip: CGRect, viewport: CGRect)] = [(root, nil, sidebar, sidebar)]
         while let next = pending.popLast() {
             guard let node = read(next.element, next.list != nil) else { continue }
             counts?.count("role." + node.role)
@@ -133,21 +161,18 @@ enum ProjectRows {
             if node.expanded == false && (node.frame?.height ?? 0) < 8 { continue }
             if node.role == "AXLink" || node.role == "AXButton" {
                 guard let list, let link = node.frame else { continue }
-                let labels = ([node.label] + node.aliases).filter { !$0.isEmpty }
+                let labels = node.labels
                 if !labels.isEmpty { counts?.count("namedProjectControls") }
-                let project = String(list.dropFirst("Chats in ".count))
-                let direct = node.directKey ?? node.url.flatMap(ChatIdentity.key(for:))
-                let key = direct ?? catalog.match(project: project, labels: labels)
-                guard let key, !seen.contains(key) else { continue }
+                guard let key = node.chatKey(in: list, catalog: catalog), !seen.contains(key) else { continue }
                 if let counts, counts.targetKey == key {
                     counts.target["foundInProject"] = true
                     counts.target["rowFrame"] = NSStringFromRect(link)
                     counts.target["clip"] = NSStringFromRect(next.clip)
                 }
-                let intersection = link.intersection(next.clip)
+                let visibleClip = next.clip.intersection(next.viewport)
+                let prepare = prepareNearby && preferences.markers[key] != nil
+                let intersection = link.intersection(prepare ? next.clip : visibleClip)
                 guard intersection.width >= 4, intersection.height >= 8 else { continue }
-                counts?.count("visibleProjectControls")
-                counts?.count(direct == nil ? "catalogMatches" : "directMatches")
                 let expected = catalog.titlesByKey[key] ?? Set(labels.map(normalizedTitle))
                 let captions = catalog.titlesByKey[key] ?? Set(node.label.components(separatedBy: .newlines).map(normalizedTitle))
                 let titleFrame = node.textFrames.first { text, frame in
@@ -156,14 +181,26 @@ enum ProjectRows {
                 }?.1
                 if titleFrame != nil { counts?.count("textAnchors") }
                 let style = preferences.style(for: key)
-                guard let badge = SidebarGeometry.badge(for: link, in: sidebar, size: style.size,
-                                                       titleStart: titleFrame?.minX, clip: next.clip) else { continue }
-                if let counts, counts.targetKey == key { counts.target["badgeFrame"] = NSStringFromRect(badge) }
-                let hover = SidebarGeometry.hoverSlot(for: intersection, in: sidebar)
-                let candidates = SidebarGeometry.hitPoints(in: intersection).map { point in
-                    ProjectRow(key: key, link: link, hoverRegion: hover, badge: badge, hitPoint: point,
+                guard let badge = SidebarGeometry.badge(for: link, in: lookupArea, size: style.size,
+                                                       titleStart: titleFrame?.minX, clip: prepare ? next.clip : visibleClip) else { continue }
+                let onScreen = next.viewport.contains(badge)
+                let titleArea = onScreen ? intersection.intersection(next.viewport) : intersection
+                let hover = SidebarGeometry.hoverSlot(for: titleArea, in: sidebar)
+                let candidates = SidebarGeometry.hitPoints(in: titleArea).map { point in
+                    ProjectRow(key: key, link: link, hoverRegion: hover, scrollViewport: next.viewport,
+                               badge: badge, hitPoint: point,
                                listName: list, expectedTitles: expected, control: node.control, style: style,
                                title: catalog.displayTitles[key] ?? labels.first ?? "")
+                }
+                if !onScreen {
+                    if prepare, let candidate = candidates.first { nearby?(candidate) }
+                    continue
+                }
+                counts?.count("visibleProjectControls")
+                counts?.count(node.identity == nil ? "catalogMatches" : "directMatches")
+                if let counts, counts.targetKey == key {
+                    counts.target["clip"] = NSStringFromRect(visibleClip)
+                    counts.target["badgeFrame"] = NSStringFromRect(badge)
                 }
                 let row = candidates.first { visible(next.element, $0) }
                 if let counts, counts.targetKey == key, let diagnoseHit, let sample = row ?? candidates.first {
@@ -178,8 +215,12 @@ enum ProjectRows {
                 continue
             }
             let clipToList = isProject && node.frame?.isEmpty == false
-            let clip = node.clipsChildren || clipToList ? node.frame.map(next.clip.intersection) ?? next.clip : next.clip
-            if !clip.isEmpty { pending.append(contentsOf: node.children.reversed().map { ($0, list, clip) }) }
+            let viewport = isProject ? next.clip : next.viewport
+            // Keep one screen of mounted project rows available on either
+            // side. Only saved marks can enter the noninteractive buffer.
+            let region = isProject && prepareNearby ? next.clip.insetBy(dx: 0, dy: -sidebar.height) : next.clip
+            let clip = node.clipsChildren || clipToList ? node.frame.map(region.intersection) ?? region : region
+            if !clip.isEmpty { pending.append(contentsOf: node.children.reversed().map { ($0, list, clip, viewport) }) }
         }
         // A transient layout can leave two mounted chats at the same location.
         // Consult point evidence only to disambiguate these collisions.
@@ -249,13 +290,16 @@ private enum AX {
     }
 
     static func sidebarNode(_ element: AXUIElement, inProject: Bool, viewport: CGRect?,
-                            coordinates: SidebarCoordinates) -> SidebarNode<AXUIElement>? {
-        let data = values(element, ["AXRole", "AXPosition", "AXSize", "AXChildren", "AXHidden", "AXDOMClassList"])
-        guard data.count == 6, data[4] as? Bool != true, let role = data[0] as? String else { return nil }
+                            coordinates: SidebarCoordinates, tracking: Bool = false) -> SidebarNode<AXUIElement>? {
+        let names = ["AXTitle", "AXDescription", "AXURL", "AXIdentifier", "AXDOMIdentifier"]
+        let fields = ["AXRole", "AXPosition", "AXSize", "AXHidden"]
+        let data = values(element, fields + (tracking ? names : ["AXChildren", "AXDOMClassList"]))
+        guard data.count >= 6, data[3] as? Bool != true, let role = data[0] as? String else { return nil }
         let bounds = frame(position: data[1], size: data[2]).map(coordinates.screenFrame)
-        var children = data[3] as? [AXUIElement] ?? []
+        var children = data[4] as? [AXUIElement] ?? []
         let outside = viewport.map { view in bounds.map { !$0.intersects(view) } ?? true } ?? false
         guard inProject, !outside, role == "AXButton" || role == "AXLink" else {
+            if tracking { return nil }
             let label = role == "AXList" ? listLabel(element) : ""
             let clip = ProjectRows.clipsChildren(role: role, classes: data[5] as? [String] ?? [])
             var expanded: Bool?
@@ -271,14 +315,14 @@ private enum AX {
             return SidebarNode(role: role, label: label,
                                frame: bounds, url: nil, children: children, clipsChildren: clip, expanded: expanded)
         }
-        let attrs = values(element, ["AXTitle", "AXDescription", "AXURL", "AXIdentifier", "AXDOMIdentifier", "AXTitleUIElement"])
-        guard attrs.count == 6 else { return nil }
+        let attrs = tracking ? Array(data.dropFirst(fields.count)) : values(element, names + ["AXTitleUIElement"])
+        guard attrs.count >= names.count else { return nil }
         let url = (attrs[2] as? URL) ?? (attrs[2] as? String).flatMap(URL.init(string:))
         let raw = [attrs[0], attrs[1]].compactMap { $0 as? String }.filter { !$0.isEmpty }
         var aliases = raw.flatMap { $0.components(separatedBy: .newlines) }
         var textFrames: [(String, CGRect)] = []
         var candidates = children
-        if let title = AX.element(attrs[5]) { candidates.insert(title, at: 0) }
+        if !tracking, let title = AX.element(attrs[5]) { candidates.insert(title, at: 0) }
         // Limit this lookup to labels inside one project-row control.
         var cursor = 0
         while cursor < min(candidates.count, 12) {
@@ -400,16 +444,29 @@ private enum AX {
         return titleHit(hit, control: control, row: row, at: row.hitPoint, coordinates: coordinates)?.accepted == true
     }
 
-    static func confirmsPosition(of row: ProjectRow, in app: AXUIElement, coordinates: SidebarCoordinates) -> Bool {
-        guard let control = row.control else { return false }
+    static func positionHit(for row: ProjectRow, in app: AXUIElement, coordinates: SidebarCoordinates,
+                            catalog: ChatCatalog) -> SidebarPositions.Hit {
+        guard let control = row.control else { return .unknown }
         let visibleRow = row.link.intersection(row.hoverRegion)
-        return SidebarGeometry.hitPoints(in: visibleRow).contains { point in
+        for point in SidebarGeometry.hitPoints(in: visibleRow) {
             guard let hit = AX.hit(app, point), let bounds = frame(hit), bounds.height <= max(row.link.height * 2, 48),
-                  coordinates.screenFrame(bounds).insetBy(dx: -2, dy: -2).contains(point) else { return false }
-            if firstAncestor(of: hit, matching: { CFEqual($0, control) }) != nil { return true }
-            guard let title = titleHit(hit, control: control, row: row, at: point, coordinates: coordinates) else { return false }
-            return title.accepted && title.titleMatches
+                  coordinates.screenFrame(bounds).insetBy(dx: -2, dy: -2).contains(point) else { continue }
+            let button = firstAncestor(of: hit) { node in
+                if CFEqual(node, control) { return true }
+                let role = values(node, ["AXRole"]).first as? String
+                return role == "AXButton" || role == "AXLink"
+            }
+            if let button {
+                if CFEqual(button, control) { return .match }
+                if let other = sidebarNode(button, inProject: true, viewport: visibleRow, coordinates: coordinates),
+                   let key = other.chatKey(in: row.listName, catalog: catalog), key != row.key { return .conflict }
+            }
+            if let title = titleHit(hit, control: control, row: row, at: point, coordinates: coordinates),
+               title.aligned, title.hasText {
+                return title.accepted ? .match : .conflict
+            }
         }
+        return .unknown
     }
 
     static func hitSummary(_ control: AXUIElement, in app: AXUIElement, row: ProjectRow, clip: CGRect,
@@ -446,7 +503,9 @@ struct SidebarSnapshot {
     let rows: [ProjectRow]
     let status: String
     var viewport: CGRect?
-    var hostWindow: DesktopWindow?
+    var tracking: SidebarTracking?
+    var pendingPositions = false
+    var nearby: [ProjectRow] = []
 
     func stillContains(_ previous: ProjectRow) -> Bool {
         stillContains(previous, at: nil)
@@ -462,6 +521,37 @@ struct SidebarSnapshot {
             }
             return abs(current.badge.midY - previous.badge.midY) <= 3 && abs(current.badge.midX - previous.badge.midX) <= 3
         }
+    }
+}
+
+// This immutable snapshot lets motion reads run independently of a full scan.
+struct SidebarTracking {
+    let host: DesktopWindow
+    let coordinates: SidebarCoordinates
+    let badgeOwners: Set<pid_t>
+    let catalog: ChatCatalog
+
+    func movingBadges(for rows: [ProjectRow]) -> [String: MarkerMotion.Sample] {
+        let stack = WindowStack.current()
+        guard stack.stillContains(host) else { return [:] }
+        var positions: [String: MarkerMotion.Sample] = [:]
+        for row in rows {
+            guard let control = row.control,
+                  let node = AX.sidebarNode(control, inProject: true, viewport: nil,
+                                            coordinates: coordinates, tracking: true) else {
+                positions[row.key] = .unavailable
+                continue
+            }
+            // Some older controls expose their title only through child text.
+            let fullNode = node.identity == nil && node.labels.isEmpty
+                ? AX.sidebarNode(control, inProject: true, viewport: row.scrollViewport, coordinates: coordinates) : node
+            guard let fullNode, let badge = row.movingBadge(for: fullNode, catalog: catalog, includeNearby: true) else { continue }
+            if row.scrollViewport.contains(badge) && !stack.exposes(host.id, throughout: badge, badgeOwners: badgeOwners) {
+                continue
+            }
+            positions[row.key] = .measured(badge)
+        }
+        return positions
     }
 }
 
@@ -597,9 +687,12 @@ final class SidebarReader {
             catalog = ChatCatalog.read(from: ChatCatalog.directory)
             lastCatalogRead = now
         }
-        let viewport = counts?.targetKey == nil ? sidebar : nil
+        let lookup = preferences.markers.isEmpty ? sidebar : sidebar.insetBy(dx: 0, dy: -sidebar.height)
+        let viewport = counts?.targetKey == nil ? lookup : nil
+        var nearby: [ProjectRow] = []
         var coveredRows = false
-        let rows = ProjectRows.collect(from: nav, in: sidebar, counts: counts, catalog: catalog, preferences: preferences, read: {
+        let rows = ProjectRows.collect(from: nav, in: sidebar, counts: counts, catalog: catalog, preferences: preferences,
+                                       nearby: { nearby.append($0) }, read: {
             AX.sidebarNode($0, inProject: $1, viewport: viewport, coordinates: coordinates)
         }, diagnoseHit: { control, row in
             var details = AX.hitSummary(control, in: app, row: row, clip: sidebar.intersection(row.hoverRegion),
@@ -619,8 +712,11 @@ final class SidebarReader {
                 scrollContext = (scroll, hostWindow.id)
                 scrollPositions = SidebarPositions()
             }
-            alignedRows = scrollPositions.alignedRows(rows) { AX.confirmsPosition(of: $0, in: app, coordinates: coordinates) }
+            alignedRows = scrollPositions.alignedRows(rows) {
+                AX.positionHit(for: $0, in: app, coordinates: coordinates, catalog: catalog)
+            }
             counts?.totals["positionsConfirmedAfterScroll"] = alignedRows.count
+            counts?.totals["candidatesAfterScroll"] = rows.count
         } else {
             alignedRows = rows
         }
@@ -634,7 +730,13 @@ final class SidebarReader {
         } else {
             status = "\(alignedRows.count) visible project \(alignedRows.count == 1 ? "chat" : "chats")"
         }
-        return SidebarSnapshot(rows: alignedRows, status: status, viewport: sidebar, hostWindow: hostWindow)
+        let tracking = SidebarTracking(host: hostWindow, coordinates: coordinates, badgeOwners: badgeOwners, catalog: catalog)
+        let visibleKeys = Set(rows.map(\.key))
+        let unique = Dictionary(grouping: nearby, by: \.key).compactMap { key, matches in
+            matches.count == 1 && !visibleKeys.contains(key) ? matches.first : nil
+        }
+        return SidebarSnapshot(rows: alignedRows, status: status, viewport: sidebar, tracking: tracking,
+                               pendingPositions: alignedRows.count < rows.count, nearby: unique)
     }
 
 }

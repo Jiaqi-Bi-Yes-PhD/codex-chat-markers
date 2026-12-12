@@ -9,20 +9,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var knownChatNames: [String: String] = [:]
     private let reader = SidebarReader()
     private let worker = DispatchQueue(label: "project-stars.accessibility", qos: .userInitiated)
+    private let motionWorker = DispatchQueue(label: "project-stars.motion", qos: .userInteractive)
     private let targetID = "com.openai.codex"
     private var statusItem: NSStatusItem!
     private var timer: Timer?
     private var scrollMonitor: Any?
     private var localScrollMonitor: Any?
-    private var panels: [String: BadgePanel] = [:]
+    private var scrollTap: CFMachPort?
+    private let panel = BadgePanel()
+    private var buttons: [String: StarButton] = [:]
     private var rows: [ProjectRow] = []
     private var sidebarViewport: CGRect?
-    private var hostWindow: DesktopWindow?
-    private var currentPID: pid_t?
+    private var tracking: SidebarTracking?
+    private var currentPID: pid_t? {
+        didSet { if currentPID != oldValue { observeScrolls(for: currentPID) } }
+    }
     private var lastScan = 0.0
+    private var lastMotionInput = 0.0
     private var scrollingUntil = 0.0
     private var scrollMotion = SidebarScrollMotion()
     private var scrollRevision: Int?
+    private var followingScroll = false
+    private var readingMotion = false
+    private var movingMarkers: [String: MarkerMotion] = [:]
+    private var trackpadUpdates = 0
+    private var trackpadUpdateTime = 0.0
+    private var trackpadTiming = TrackpadTiming()
+    private var presentationLead: CGFloat = 0
+    private var refreshRate = 60
     private var revision = 0
     private var scanning = false
     private var choosing = false
@@ -66,7 +80,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let sidebarEvents: NSEvent.EventTypeMask = [.scrollWheel, .leftMouseDown, .leftMouseDragged, .leftMouseUp]
         scrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: sidebarEvents) { [weak self] event in
-            self?.sidebarInput(event)
+            guard let self else { return }
+            if event.type == .scrollWheel, self.usingScrollTap { return }
+            self.sidebarInput(event)
         }
         localScrollMonitor = NSEvent.addLocalMonitorForEvents(matching: sidebarEvents) { [weak self] event in
             self?.sidebarInput(event)
@@ -88,12 +104,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        observeScrolls(for: nil)
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
         if let localScrollMonitor { NSEvent.removeMonitor(localScrollMonitor) }
         worker.sync { reader.disconnect() }
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         DistributedNotificationCenter.default().removeObserver(self)
         NotificationCenter.default.removeObserver(self)
+    }
+
+    private var usingScrollTap: Bool {
+        guard let scrollTap else { return false }
+        return CFMachPortIsValid(scrollTap) && CGEvent.tapIsEnabled(tap: scrollTap)
+    }
+
+    // Observe only scroll events being delivered to the foreground Codex
+    // process. The AppKit monitor covers Macs where this tap is unavailable.
+    private func observeScrolls(for pid: pid_t?) {
+        if let scrollTap { CFMachPortInvalidate(scrollTap) }
+        scrollTap = nil
+        guard let pid, requested, trusted else { return }
+        let wheelMask: CGEventMask = 1 << CGEventType.scrollWheel.rawValue
+        let tap = CGEvent.tapCreateForPid(pid: pid, place: .headInsertEventTap, options: .listenOnly,
+                                          eventsOfInterest: wheelMask, callback: { _, type, event, context in
+            if type == .scrollWheel, let context, let wheel = NSEvent(cgEvent: event) {
+                let delegate = Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue()
+                delegate.sidebarInput(wheel)
+            }
+            return Unmanaged.passUnretained(event)
+        }, userInfo: Unmanaged.passUnretained(self).toOpaque())
+        guard let tap, let source = CFMachPortCreateRunLoopSource(nil, tap, -1) else { return }
+        scrollTap = tap
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -166,19 +208,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let token = locateToken, let key = locateKey else { return }
         var report = latestTrace
         report["status"] = status
+        report["scrollSource"] = usingScrollTap ? "Codex scroll events" : "AppKit monitor"
+        if trackpadUpdates > 0 {
+            report["lastTrackpadUpdates"] = trackpadUpdates
+            report["meanTrackpadHandlerMs"] = 1000 * trackpadUpdateTime / Double(trackpadUpdates)
+        }
         let positionConfirmed = (report["hitTest"] as? [String: Any])?["rowPositionConfirmed"] as? Bool == true
         var onScreen = false
         let target = rows.first { $0.key == key }
-        if let pid = currentPID, let row = target, let panel = panels[key] {
-            let visible = panel.visibilityReport(above: pid, expected: row.badge)
+        if let pid = currentPID, let row = target, let button = buttons[key] {
+            let visible = panel.visibilityReport(for: button, above: pid, expected: row.badge)
             report.merge(visible) { _, new in new }
             onScreen = visible["frontmostAtStar"] as? Bool == true &&
                 visible["aboveCodex"] as? Bool == true && visible["painted"] as? Bool == true
         }
         let sustained = visibilityStreak.isSustained(onScreen: onScreen, now: now)
         var pickerReady = false
-        if sustained, positionConfirmed, let row = target, let pid = currentPID, let panel = panels[key] {
-            let hitReport = panel.pickerHitReport(above: pid, titlePoint: row.hitPoint)
+        if sustained, positionConfirmed, let row = target, let pid = currentPID, let button = buttons[key] {
+            let hitReport = panel.pickerHitReport(for: button, above: pid, titlePoint: row.hitPoint)
             report.merge(hitReport) { _, new in new }
             pickerReady = hitReport["shapeRoutingValid"] as? Bool == true && canPick(row, pid: pid)
         }
@@ -235,11 +282,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func sidebarInput(_ event: NSEvent) {
+        let now = ProcessInfo.processInfo.systemUptime
         guard requested, trusted, let pid = currentPID, !choosing, let viewport = sidebarViewport,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-        let pointer = NSEvent.mouseLocation
-        let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
-        let point = event.cgEvent?.location ?? CGPoint(x: pointer.x, y: primaryTop - pointer.y)
+              let top = NSScreen.screens.first?.frame.maxY else { return }
+        let point = event.cgEvent?.location ?? CGPoint(x: NSEvent.mouseLocation.x, y: top - NSEvent.mouseLocation.y)
         let moved: Bool
         if event.type == .scrollWheel {
             moved = scrollMotion.wheel(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY, point: point,
@@ -247,25 +293,112 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             moved = scrollMotion.mouse(event.type, point: point, viewport: viewport)
         }
-        guard moved else { return }
-        scrollingUntil = ProcessInfo.processInfo.systemUptime + 0.13
-        clearRows(keepingSidebar: true)
-        scrollRevision = revision
+        guard moved else {
+            if followingScroll, event.type == .scrollWheel, presentationLead != 0,
+               event.phase.contains(.ended) || event.phase.contains(.cancelled) ||
+               event.momentumPhase.contains(.ended) || event.momentumPhase.contains(.cancelled) {
+                presentationLead = 0
+                trackpadTiming = TrackpadTiming()
+                placeMovingMarkers()
+            }
+            return
+        }
+        if !followingScroll {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            followingScroll = true
+            revision += 1
+            scrollRevision = revision
+            lastScan = 0
+            trackpadUpdates = 0
+            trackpadUpdateTime = 0
+            trackpadTiming = TrackpadTiming()
+            presentationLead = 0
+            refreshRate = panel.screen?.maximumFramesPerSecond ?? 60
+            visibilityStreak = VisibilityStreak()
+            movingMarkers.removeAll(keepingCapacity: true)
+            for (key, button) in buttons {
+                let revealed = now < revealUntil && (locateKey == nil || locateKey == key)
+                if store.preferences.markers[key] != nil || revealed {
+                    movingMarkers[key] = MarkerMotion(frame: panel.screenFrame(of: button, primaryTop: top))
+                } else {
+                    button.isHidden = true
+                }
+            }
+        }
+        lastMotionInput = now
+        scrollingUntil = now + 0.09
+        if event.type == .scrollWheel, event.hasPreciseScrollingDeltas, event.scrollingDeltaY != 0,
+           !movingMarkers.isEmpty {
+            // Move immediately in the event callback. Do not wait for an AX
+            // round trip or for the next background scan of the sidebar.
+            presentationLead = trackpadTiming.lead(delta: event.scrollingDeltaY, timestamp: event.timestamp,
+                                                   now: now, refreshRate: refreshRate)
+            for row in rows { movingMarkers[row.key]?.advance(by: event.scrollingDeltaY, now: now) }
+            placeMovingMarkers()
+            trackpadUpdates += 1
+            trackpadUpdateTime += ProcessInfo.processInfo.systemUptime - now
+        }
+        followScroll(pid: pid)
+    }
+
+    private func placeMovingMarkers() {
+        var shifted = false
+        for row in rows {
+            guard let button = buttons[row.key], let movement = movingMarkers[row.key] else { continue }
+            if !shifted && movement.visible {
+                let drawn = movement.presentationFrame(lead: presentationLead, in: row.scrollViewport)
+                panel.scroll(to: drawn.minY - row.badge.minY)
+                shifted = true
+            }
+            panel.track(button, movement: movement, in: row.scrollViewport, lead: presentationLead)
+        }
+        panel.presentScroll()
+    }
+
+    private func followScroll(pid: pid_t) {
+        guard !readingMotion, let tracking else { return }
+        let marked = rows.filter { movingMarkers[$0.key] != nil }
+        guard !marked.isEmpty else { return }
+        readingMotion = true
+        let generation = revision
+        let interval = trackpadUpdates > 0 ? 0.024 : 0.008
+        motionWorker.asyncAfter(deadline: .now() + interval) { [weak self] in
+            guard let self else { return }
+            let sampledAt = ProcessInfo.processInfo.systemUptime
+            let positions = tracking.movingBadges(for: marked)
+            DispatchQueue.main.async {
+                self.readingMotion = false
+                guard self.followingScroll, self.revision == generation, self.currentPID == pid,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                for row in marked {
+                    let sample = positions[row.key] ?? .hidden
+                    self.movingMarkers[row.key]?.receive(sample, sampledAt: sampledAt)
+                }
+                if sampledAt - self.lastMotionInput >= 0.03 { self.presentationLead = 0 }
+                self.placeMovingMarkers()
+                if ProcessInfo.processInfo.systemUptime < self.scrollingUntil {
+                    self.followScroll(pid: pid)
+                }
+            }
+        }
     }
 
     private func clearRows(keepingSidebar: Bool = false) {
         revision += 1
+        followingScroll = false
+        movingMarkers.removeAll()
         if !keepingSidebar {
             sidebarViewport = nil
             scrollMotion = SidebarScrollMotion()
             scrollRevision = nil
             scrollingUntil = 0
         }
-        hostWindow = nil
+        tracking = nil
         visibilityStreak = VisibilityStreak()
         rows.removeAll()
-        for panel in panels.values { panel.orderOut(nil) }
-        panels.removeAll()
+        panel.orderOut(nil)
+        for button in buttons.values { button.removeFromSuperview() }
+        buttons.removeAll()
         lastScan = 0
     }
 
@@ -286,27 +419,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let pid = app.processIdentifier
         if currentPID != pid { clearRows(); currentPID = pid }
+        scrollMotion.reconcileDrag(leftButtonDown: NSEvent.pressedMouseButtons & 1 != 0)
         guard now >= scrollingUntil, !scrollMotion.draggingScrollbar else { return }
-        showBadges(pid: pid)
-        let interval = scrollRevision != nil && now < scrollingUntil + 2 ? 0.18 : 0.7
+        // Drawing the cached pre-scroll rows here would briefly snap markers back.
+        if scrollRevision == nil { showBadges(pid: pid) }
+        let interval = scrollRevision != nil && now < scrollingUntil + 2 ? 0.1 : 0.7
         guard !scanning, now - lastScan >= interval else { return }
+        followingScroll = false
         scanning = true
         lastScan = now
         let generation = revision
         let scroll = scrollRevision
+        let movingKeys = Set(movingMarkers.keys.filter { buttons[$0]?.isHidden == false })
         let request = locateToken
         let keyToTrace = request == nil ? nil : locateKey
         let preferences = store.preferences
         worker.async { [weak self] in
             guard let self else { return }
-            let counts = keyToTrace.map { ScanCounts(targetKey: $0) }
-            let snapshot = self.reader.scan(pid: pid, counts: counts, preferences: preferences, afterScroll: scroll)
+            let initialCounts = keyToTrace.map { ScanCounts(targetKey: $0) }
+            let first = self.reader.scan(pid: pid, counts: initialCounts, preferences: preferences, afterScroll: scroll)
+            let snapshot: SidebarSnapshot
+            let counts: ScanCounts?
+            if first.pendingPositions || !movingKeys.isSubset(of: first.rows.map(\.key)) {
+                // Keep the moving panels in place while a second reading
+                // resolves inconclusive point hits, avoiding a blank frame.
+                counts = keyToTrace.map { ScanCounts(targetKey: $0) }
+                snapshot = self.reader.scan(pid: pid, counts: counts, preferences: preferences, afterScroll: scroll)
+            } else {
+                counts = initialCounts
+                snapshot = first
+            }
             DispatchQueue.main.async {
                 self.scanning = false
                 guard self.requested, !self.choosing, generation == self.revision, self.currentPID == pid,
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-                self.rows = snapshot.rows
-                self.hostWindow = snapshot.hostWindow
+                self.movingMarkers.removeAll(keepingCapacity: true)
+                if snapshot.viewport != nil && !snapshot.pendingPositions { self.scrollRevision = nil }
+                self.rows = snapshot.rows + snapshot.nearby
+                self.tracking = snapshot.tracking
                 if snapshot.viewport != nil {
                     let grouped = Dictionary(grouping: snapshot.rows, by: \.title)
                     let names = Dictionary(uniqueKeysWithValues: snapshot.rows.filter { !$0.title.isEmpty }.map { row in
@@ -326,6 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.latestTrace = counts.target
                     self.latestTrace["structureCounts"] = counts.totals
                     self.latestTrace["eligibleRows"] = snapshot.rows.count
+                    self.latestTrace["nearbyMarkers"] = snapshot.nearby.count
                     self.visibilityStreak.recordScan(foundTarget: snapshot.rows.contains { $0.key == keyToTrace })
                 }
                 self.showBadges(pid: pid)
@@ -335,11 +486,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func showBadges(pid: pid_t) {
         guard let primaryTop = NSScreen.screens.first?.frame.maxY else { return }
-        if let hostWindow, !WindowStack.current().stillContains(hostWindow) {
+        if let tracking, !WindowStack.current().stillContains(tracking.host) {
             clearRows()
             return
         }
         let pointer = NSEvent.mouseLocation
+        if let viewport = sidebarViewport {
+            panel.prepare(for: rows.map(\.badge), in: viewport, primaryTop: primaryTop)
+        }
         var visible = Set<String>()
         for row in rows {
             let entry = store.preferences.markers[row.key]
@@ -348,17 +502,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let hover = SidebarGeometry.appKit(row.hoverRegion, primaryTop: primaryTop)
             let revealing = ProcessInfo.processInfo.systemUptime < revealUntil && (locateKey == nil || locateKey == row.key)
             visible.insert(row.key)
-            let panel = panels[row.key] ?? BadgePanel()
-            if panels[row.key] == nil {
-                panels[row.key] = panel
-                panel.star.menuStateChanged = { [weak self] open in self?.choosing = open }
-                panel.star.picked = { [weak self, weak panel] color in
+            let button = buttons[row.key] ?? panel.makeButton()
+            if buttons[row.key] == nil {
+                buttons[row.key] = button
+                button.menuStateChanged = { [weak self] open in self?.choosing = open }
+                button.picked = { [weak self, weak button] color in
                     self?.store.set(color, for: row.key)
-                    panel?.star.color = color
+                    button?.color = color
                 }
-                panel.star.useAppColor = { [weak self] in self?.store.useDefaultColor(for: row.key) }
+                button.useAppColor = { [weak self] in self?.store.useDefaultColor(for: row.key) }
             }
-            panel.star.mayOpen = { [weak self, weak panel] in
+            button.mayOpen = { [weak self, weak panel] in
                 let foregroundPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
                 let event = NSApp.currentEvent
                 let ownClick = foregroundPID == ProcessInfo.processInfo.processIdentifier &&
@@ -369,23 +523,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let point = panel.convertPoint(toScreen: event.locationInWindow)
                     click = CGPoint(x: point.x, y: primaryTop - point.y)
                 }
+                // Changing NSWindow.ignoresMouseEvents during a scroll makes
+                // transparent corners intercept clicks after it ends.
+                guard self?.followingScroll == false, self?.movingMarkers[row.key] == nil else { return false }
                 guard front && self?.canPick(row, pid: pid, at: click) == true else {
                     self?.clearRows(keepingSidebar: true)
                     return false
                 }
                 return true
             }
-            if panel.star.color != color { panel.star.color = color }
-            panel.star.shape = row.style.shape
-            panel.star.appColor = store.preferences.standard.color
-            panel.star.inheritsColor = entry != nil && entry?.color == nil
-            panel.star.titleHovered = hover.contains(pointer) || revealing
-            let frame = SidebarGeometry.appKit(row.badge, primaryTop: primaryTop)
-            if panel.frame != frame { panel.setFrame(frame, display: true) }
-            if !panel.isVisible { panel.orderFrontRegardless() }
+            if button.color != color { button.color = color }
+            button.shape = row.style.shape
+            button.appColor = store.preferences.standard.color
+            button.inheritsColor = entry != nil && entry?.color == nil
+            button.titleHovered = hover.contains(pointer) || revealing
+            panel.place(button, at: row.badge, hidden: !row.scrollViewport.contains(row.badge))
         }
-        for key in Array(panels.keys) where !visible.contains(key) {
-            panels.removeValue(forKey: key)?.orderOut(nil)
+        for key in Array(buttons.keys) where !visible.contains(key) {
+            buttons.removeValue(forKey: key)?.removeFromSuperview()
+        }
+        if buttons.isEmpty {
+            if panel.isVisible { panel.orderOut(nil) }
+        } else if !panel.isVisible {
+            panel.orderFrontRegardless()
         }
     }
 

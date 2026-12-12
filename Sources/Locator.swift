@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 struct VisibilityStreak {
     private(set) var freshScans = 0
@@ -46,32 +47,81 @@ enum StarLocator {
 }
 
 final class BadgePanel: NSPanel {
-    let star = StarButton()
+    private let surface = NSView()
+    private var column = CGRect.zero
 
     init() {
-        let rect = CGRect(x: 0, y: 0, width: MarkerSize.regular.points, height: MarkerSize.regular.points)
-        super.init(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
-        level = .floating
+        level = DesktopWindow.markerLevel
         animationBehavior = .none
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        let surface = NSView(frame: rect)
-        star.frame = surface.bounds
-        star.autoresizingMask = [.width, .height]
-        star.liveAppearance = true
-        star.hidesUnusedOutline = true
-        surface.addSubview(star)
+        surface.wantsLayer = true
         contentView = surface
     }
 
     override var canBecomeKey: Bool { false }
 
-    var samplePoints: (inside: [CGPoint], outside: [CGPoint]) {
+    func makeButton() -> StarButton {
+        let star = StarButton()
+        star.liveAppearance = true
+        star.hidesUnusedOutline = true
+        surface.addSubview(star)
+        return star
+    }
+
+    // A single transparent window spans just the marker column. Its frame
+    // stays fixed during a gesture, including on a secondary display.
+    func prepare(for badges: [CGRect], in viewport: CGRect, primaryTop: CGFloat) {
+        guard let left = badges.map(\.minX).min(), let right = badges.map(\.maxX).max() else { return }
+        column = CGRect(x: left, y: viewport.minY, width: right - left, height: viewport.height)
+        let screen = SidebarGeometry.appKit(column, primaryTop: primaryTop)
+        if frame != screen { setFrame(screen, display: false) }
+        scroll(to: 0)
+    }
+
+    func place(_ star: StarButton, at badge: CGRect, hidden: Bool = false) {
+        let local = CGRect(x: badge.minX - column.minX, y: column.maxY - badge.maxY + surface.bounds.minY,
+                           width: badge.width, height: badge.height)
+        if star.frame != local { star.frame = local }
+        if star.isHidden != hidden { star.isHidden = hidden }
+    }
+
+    // All rows move together in a single bounds change. Only adjust a
+    // button's own frame if an independent row measurement calls for it.
+    func scroll(to displacement: CGFloat) {
+        let offset = (displacement * backingScaleFactor).rounded() / backingScaleFactor
+        if surface.bounds.minY != offset {
+            surface.setBoundsOrigin(CGPoint(x: 0, y: offset))
+        }
+    }
+
+    func presentScroll() {
+        // Submit the whole column together before returning to the event loop.
+        displayIfNeeded()
+        CATransaction.flush()
+    }
+
+    func track(_ star: StarButton, movement: MarkerMotion, in viewport: CGRect, lead: CGFloat = 0) {
+        var badge = movement.presentationFrame(lead: lead, in: viewport)
+        badge.origin.y = (badge.minY * backingScaleFactor).rounded() / backingScaleFactor
+        guard movement.visible, viewport.contains(badge) else {
+            if !star.isHidden { star.isHidden = true }
+            return
+        }
+        place(star, at: badge)
+    }
+
+    func screenFrame(of star: StarButton, primaryTop: CGFloat) -> CGRect {
+        SidebarGeometry.appKit(convertToScreen(star.convert(star.bounds, to: nil)), primaryTop: primaryTop)
+    }
+
+    func samplePoints(for star: StarButton) -> (inside: [CGPoint], outside: [CGPoint]) {
         func local(_ p: CGPoint) -> CGPoint {
             CGPoint(x: star.bounds.width * p.x, y: star.bounds.height * (star.isFlipped ? p.y : 1 - p.y))
         }
@@ -79,12 +129,12 @@ final class BadgePanel: NSPanel {
         return (probes.inside.map(local), probes.outside.map(local))
     }
 
-    func pickerHitReport(above pid: pid_t, titlePoint: CGPoint) -> [String: Any] {
+    func pickerHitReport(for star: StarButton, above pid: pid_t, titlePoint: CGPoint) -> [String: Any] {
         let hostIDs = Set(WindowStack.current().windows.filter { $0.pid == pid && $0.id != windowNumber }.map(\.id))
         func recipient(at local: CGPoint) -> Int {
             NSWindow.windowNumber(at: convertPoint(toScreen: local), belowWindowWithWindowNumber: 0)
         }
-        let samples = samplePoints
+        let samples = samplePoints(for: star)
         let hits = samples.inside.filter { point in
             let local = star.convert(point, to: nil)
             return recipient(at: local) == windowNumber && contentView?.hitTest(local) === star
@@ -101,8 +151,10 @@ final class BadgePanel: NSPanel {
                 "shapeRoutingValid": hits == samples.inside.count && misses == samples.outside.count && titleGoesToHost]
     }
 
-    func visibilityReport(above pid: pid_t, expected: CGRect) -> [String: Any] {
+    func visibilityReport(for star: StarButton, above pid: pid_t, expected: CGRect) -> [String: Any] {
         let id = windowNumber
+        let actual = screenFrame(of: star, primaryTop: NSScreen.screens.first?.frame.maxY ?? 0)
+        let aligned = !star.isHidden && actual == expected
         let anchor = star.shape.probes.inside[0]
         let point = CGPoint(x: expected.minX + anchor.x * expected.width, y: expected.minY + anchor.y * expected.height)
         let covering = WindowStack.current().windows.filter { $0.frame.contains(point) }
@@ -118,6 +170,7 @@ final class BadgePanel: NSPanel {
             }
         }
         return ["panelOnScreen": own != nil, "aboveCodex": above, "frontmostAtStar": own == 0,
-                "painted": ink >= 12, "badgeFrame": NSStringFromRect(expected), "display": screen?.localizedName ?? ""]
+                "painted": aligned && ink >= 12, "badgeFrame": NSStringFromRect(actual),
+                "columnFrame": NSStringFromRect(frame), "display": screen?.localizedName ?? ""]
     }
 }
