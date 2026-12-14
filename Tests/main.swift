@@ -320,6 +320,51 @@ let buttonRows = ProjectRows.collect(from: 0, in: sidebar, catalog: catalog, rea
                                      visible: { _, _ in true })
 check(buttonRows.map(\.key) == [keyA] && buttonRows.first?.listName == "Chats in Field notes",
       "A native project-row button works without a URL")
+
+// Attached chats can inherit the parent title in both threads and the
+// session index. Only the parent has a project button in this fixture.
+let attachedA = "00000000-0000-4000-8000-000000000004"
+let attachedB = "00000000-0000-4000-8000-000000000005"
+let attachmentsSQL = """
+ALTER TABLE threads ADD COLUMN attached_thread_parent_id TEXT;
+INSERT INTO threads VALUES ('\(attachedA)','Notes','','/fixture/a',0,'\(uuidA)'),
+                           ('\(attachedB)','Notes','','/fixture/a',0,'\(uuidA)');
+"""
+check(sqlite3_open(fixtureDB.path, &db) == SQLITE_OK && sqlite3_exec(db, attachmentsSQL, nil, nil, nil) == SQLITE_OK,
+      "Creates two attached chats that share the project chat's title")
+sqlite3_close(db)
+let sessionIndex = """
+{"id":"\(attachedA)","thread_name":"Notes"}
+{"id":"\(attachedB)","thread_name":"Attached notes"}
+"""
+try sessionIndex.write(to: catalogDir.appendingPathComponent("session_index.jsonl"), atomically: true, encoding: .utf8)
+let attachedCatalog = ChatCatalog.read(from: catalogDir)
+check(attachedCatalog.match(project: "Field notes", labels: ["Notes"]) == keyA &&
+      attachedCatalog.match(project: "Another project", labels: ["Notes"]) == keyB,
+      "Attached chats with inherited names leave both projects' parent buttons identifiable")
+check(attachedCatalog.match(project: "Field notes", labels: ["Attached notes"]) == nil,
+      "The session index cannot reintroduce a child as a project button")
+check(attachedCatalog.displayTitles[key(base + attachedA)!] == "Notes" &&
+      node("AXLink", "Notes", url: base + attachedA).chatKey(in: "Chats in Field notes", catalog: attachedCatalog) == key(base + attachedA),
+      "An explicit attached chat ID retains its own title and identity")
+let unmarkedRows = ProjectRows.collect(from: 0, in: sidebar, catalog: attachedCatalog,
+    read: { id, _ in tree[id] }, visible: { _, _ in true })
+check(unmarkedRows.map(\.key) == [keyA] && unmarkedRows.first?.hoverRegion.contains(buttonRows[0].starPoint) == true,
+      "An unmarked parent still has a hover control when two attached chats share its name")
+let savedStyle = MarkerOverrides(shape: .heart, size: .regular, color: .blue)
+let restoredRows = ProjectRows.collect(from: 0, in: sidebar, catalog: attachedCatalog,
+    preferences: MarkerPreferences(markers: [keyA: savedStyle]), read: { id, _ in tree[id] }, visible: { _, _ in true })
+check(restoredRows.map(\.key) == [keyA] && restoredRows.first?.style == savedStyle.resolved(using: MarkerStyle()),
+      "A saved parent marker keeps its appearance when attached chats are added")
+check(restoredRows.first?.movingBadge(for: tree[4]!, catalog: attachedCatalog) == restoredRows.first?.badge,
+      "A parent with attached chats stays identifiable during scroll tracking")
+let detachSQL = "UPDATE threads SET attached_thread_parent_id = NULL WHERE id = '\(attachedA)'"
+check(sqlite3_open(fixtureDB.path, &db) == SQLITE_OK && sqlite3_exec(db, detachSQL, nil, nil, nil) == SQLITE_OK,
+      "Converts an attached chat to a separate project chat with the same title")
+sqlite3_close(db)
+check(ChatCatalog.read(from: catalogDir).match(project: "Field notes", labels: ["Notes"]) == nil,
+      "Two separate same-title project chats still require a direct ID")
+
 let titleRow = CGRect(x: 44, y: 98, width: 187, height: 22)
 let titleText = CGRect(x: 44, y: 100, width: 175, height: 18)
 let primaryPoint = CGPoint(x: titleRow.midX, y: titleRow.midY)

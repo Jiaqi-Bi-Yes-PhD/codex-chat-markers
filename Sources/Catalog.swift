@@ -60,7 +60,7 @@ struct ChatCatalog {
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
     }
 
-    mutating func add(id: String, titles: [String], projects: Set<String>) {
+    mutating func add(id: String, titles: [String], projects: Set<String>, isAttached: Bool = false) {
         guard let uuid = UUID(uuidString: id) else { return }
         let key = ChatIdentity.localKey(uuid)
         if let title = titles.map(normalizedTitle).first(where: { !$0.isEmpty && $0.count <= 600 }) {
@@ -68,6 +68,9 @@ struct ChatCatalog {
         }
         for title in Set(titles.map(normalizedTitle)) where !title.isEmpty && title.count <= 600 {
             titlesByKey[key, default: []].insert(title)
+            // Attached chats may inherit the parent's name. Keep their titles
+            // for direct IDs, but only project rows can match a button by name.
+            guard !isAttached else { continue }
             allTitles[title, default: []].insert(key)
             if projects.isEmpty { withoutProject[title, default: []].insert(key) }
             for project in projects { byProject[normalizedTitle(project), default: [:]][title, default: []].insert(key) }
@@ -154,12 +157,15 @@ struct ChatCatalog {
         let name = columns.contains("name") ? "name" : "''"
         let projectID = columns.contains("project_id") ? "project_id" : "''"
         let archived = columns.contains("archived") ? "archived" : "0"
-        // Read archived IDs too, so old title-index entries cannot resurrect them.
-        db?.rows("SELECT id, \(name), substr(title,1,601), cwd, \(projectID), \(archived) FROM threads") { row in
+        let parentID = columns.contains("attached_thread_parent_id") ? "attached_thread_parent_id" : "''"
+        // Consume every known ID so the index fallback cannot reintroduce
+        // archived or attached chats as standalone project rows.
+        db?.rows("SELECT id, \(name), substr(title,1,601), cwd, \(projectID), \(archived), \(parentID) FROM threads") { row in
             let id = row[0], indexTitle = indexTitles.removeValue(forKey: id)
             guard row[5] == "0", !projectless.contains(id) else { return }
             let titles = [row[1], indexTitle ?? "", global?.titles?.titles?[id] ?? "", row[2]]
-            catalog.add(id: id, titles: titles, projects: projectNames(id: id, projectID: row[4], cwd: row[3]))
+            catalog.add(id: id, titles: titles, projects: projectNames(id: id, projectID: row[4], cwd: row[3]),
+                        isAttached: !row[6].isEmpty)
         }
         for (id, title) in indexTitles where !projectless.contains(id) {
             catalog.add(id: id, titles: [title], projects: projectNames(id: id, projectID: "", cwd: ""))

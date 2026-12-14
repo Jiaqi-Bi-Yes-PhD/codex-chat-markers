@@ -6,18 +6,18 @@ Mark Chats in Codex is an independent macOS menu-bar app. It uses the Accessibil
 
 ![Marker Settings showing a rose heart at 16 points](docs/marker-settings.png)
 
-## Install version 1.0.5
+## Install version 1.0.6
 
 Use macOS 13 or later with Xcode Command Line Tools and a Swift compiler. Run these commands in Terminal to build the tagged release and install it in your user Applications folder.
 
 ```sh
-git clone --branch v1.0.5 https://github.com/Jiaqi-Bi-Yes-PhD/codex-chat-markers.git
+git clone --branch v1.0.6 https://github.com/Jiaqi-Bi-Yes-PhD/codex-chat-markers.git
 cd codex-chat-markers
 ./build.sh "$HOME/Applications"
 open "$HOME/Applications/Mark Chats in Codex.app"
 ```
 
-If you downloaded the [v1.0.5 source archive](https://github.com/Jiaqi-Bi-Yes-PhD/codex-chat-markers/archive/refs/tags/v1.0.5.zip), open Terminal in the extracted folder and run the last two commands.
+If you downloaded the [v1.0.6 source archive](https://github.com/Jiaqi-Bi-Yes-PhD/codex-chat-markers/archive/refs/tags/v1.0.6.zip), open Terminal in the extracted folder and run the last two commands.
 
 ## Try it locally
 
@@ -51,6 +51,8 @@ Version 1.0.3 fits markers to the space beside each title in a compact sidebar a
 Version 1.0.4 moves visible markers with each precise trackpad event and checks their positions against the sidebar in the background. When macOS only identifies the surrounding window, two successive scans of the same chat at the same position restore its marker. A different chat at that position blocks the marker. Clicks resume after scrolling stops.
 
 Version 1.0.5 scrolls the markers together in a single transparent column. It prepares saved markers on nearby rows so they can appear as their titles enter view. When macOS permits it, the companion listens for scroll events delivered to the foreground Codex process. The standard AppKit monitor handles scrolling on other setups. During steady trackpad motion, the companion estimates up to half a display frame of movement, capped at five points. It drops that adjustment on a pause or reversal. Codex and the companion present their frames independently, so brief differences can still occur.
+
+Version 1.0.6 keeps the saved marker and hover control on a project chat when attached chats inherit its title. Where the local catalog identifies attached chats, the companion excludes them from title matching. Existing markers keep their original IDs and appearance.
 
 The initial target is the English project sidebar in the macOS desktop app with bundle identifier `com.openai.codex`. A project must be expanded and its chat row visible. The companion recognizes project lists named **Chats in …**. For a row with a chat URL or UUID, it uses that ID directly. For a button, it matches the accessible title to local chat metadata for that project. Two button-only chats with the same title in the same project are skipped when their IDs are ambiguous. A cloud-only button whose title is absent from the local catalog is also skipped. App updates and other UI languages can require a matching change.
 
