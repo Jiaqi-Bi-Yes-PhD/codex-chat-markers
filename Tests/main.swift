@@ -463,6 +463,54 @@ func mountedRows(_ controls: [Int: SidebarNode<Int>], project: String = "Field n
     return SidebarSnapshot(rows: found, status: "")
 }
 let editable = mountedRows([4: node("AXButton", "Notes", frame: titleRow)]).rows[0]
+// A floating Codex surface can fill a display while clicks go directly
+// through to the regular window underneath it.
+let screenOverlay = DesktopWindow(id: 103, pid: desktop.pid, layer: NSWindow.Level.floating.rawValue,
+                                  frame: CGRect(x: 0, y: 0, width: 1440, height: 930), spansDisplay: true)
+let overlayStack = [badgeWindow, screenOverlay, desktop]
+let passing = WindowStack(windows: overlayStack) { _, _ in desktop.id }
+let overlayRows = mountedRows([4: node("AXButton", "Notes", frame: titleRow)], stack: passing)
+check(overlayRows.stillContains(editable, at: editable.starPoint) &&
+      overlayRows.rows.first?.hoverRegion.contains(editable.hitPoint) == true,
+      "A pass-through Codex overlay preserves the project marker and hover control")
+let underMarker = WindowStack(windows: overlayStack) { point, below in
+    if below == 0 && slot.contains(point) { return badgeWindow.id }
+    return below == 0 || below == badgeWindow.id ? desktop.id : 0
+}
+check(underMarker.exposes(desktop.id, throughout: slot, badgeOwners: [11]) &&
+      underMarker.exposes(desktop.id, at: center, badgeOwners: [11]),
+      "An existing marker checks the click destination below its own column")
+let blocking = WindowStack(windows: overlayStack) { _, below in below == 0 ? badgeWindow.id : screenOverlay.id }
+check(!blocking.exposes(desktop.id, at: center, badgeOwners: [11]) &&
+      !blocking.exposes(desktop.id, throughout: slot, badgeOwners: [11]),
+      "A Codex overlay that accepts clicks below the marker blocks it")
+let edgeCovered = WindowStack(windows: overlayStack) { point, _ in
+    point.x > slot.maxX - 1 && point.y < slot.minY + 1 ? screenOverlay.id : desktop.id
+}
+check(edgeCovered.exposes(desktop.id, at: center, badgeOwners: [11]) &&
+      !edgeCovered.exposes(desktop.id, throughout: slot, badgeOwners: [11]),
+      "A covered corner blocks the marker even when its center is clear")
+let titleCovered = WindowStack(windows: overlayStack) { point, _ in titleRow.contains(point) ? screenOverlay.id : desktop.id }
+check(mountedRows([4: node("AXButton", "Notes", frame: titleRow)], stack: titleCovered).rows.isEmpty,
+      "An interactive overlay covering only the title prevents a misplaced marker")
+check(!WindowStack(windows: overlayStack).exposes(desktop.id, at: center, badgeOwners: [11]) &&
+      !WindowStack(windows: overlayStack, hitWindow: { _, _ in 0 }).exposes(desktop.id, at: center, badgeOwners: [11]),
+      "Missing window evidence cannot certify a transparent overlay")
+let otherOverlay = DesktopWindow(id: 104, pid: 12, layer: screenOverlay.layer, frame: screenOverlay.frame, spansDisplay: true)
+let smallPanel = DesktopWindow(id: 105, pid: desktop.pid, layer: screenOverlay.layer, frame: sidebar)
+let regularCover = DesktopWindow(id: 106, pid: desktop.pid, layer: 0, frame: screenOverlay.frame, spansDisplay: true)
+for window in [otherOverlay, smallPanel, regularCover] {
+    let stack = WindowStack(windows: [window, desktop]) { _, _ in desktop.id }
+    check(!stack.exposes(desktop.id, at: center, badgeOwners: [11]),
+          "A different app, smaller panel or regular Codex window still obscures the sidebar (\(window.id))")
+}
+let layered = WindowStack(windows: [badgeWindow, screenOverlay, smallPanel, desktop]) { _, _ in desktop.id }
+check(!layered.exposes(desktop.id, throughout: slot, badgeOwners: [11]),
+      "A transparent surface never hides an intervening panel from the visibility check")
+var ordinaryHits = 0
+let ordinaryStack = WindowStack(windows: [badgeWindow, desktop]) { _, _ in ordinaryHits += 1; return 0 }
+check(ordinaryStack.exposes(desktop.id, throughout: slot, badgeOwners: [11]) && ordinaryHits == 0,
+      "Ordinary unobstructed windows need no native hit queries")
 var scrolledPositions = SidebarPositions()
 check(scrolledPositions.alignedRows([editable]) { _ in .unknown }.isEmpty,
       "A scroll cannot restore a marker from an unconfirmed row rectangle")
